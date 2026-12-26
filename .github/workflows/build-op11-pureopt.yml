@@ -53,6 +53,7 @@ jobs:
         uses: ./.github/actions/build-kernel
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CCACHE_DIR: /tmp/.ccache
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           op_config_json: ${{ steps.cfg.outputs.config_json }}
