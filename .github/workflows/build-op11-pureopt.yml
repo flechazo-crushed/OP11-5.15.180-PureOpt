@@ -10,6 +10,13 @@ on:
         options:
           - O3
           - O2
+      lto_mode:
+        description: 'LTO mode (thin = fast & safe, full = max optimization)'
+        type: choice
+        default: 'thin'
+        options:
+          - thin
+          - full
       rekernel_module:
         description: 'Build Re-Kernel module (for NoActive / Freezeit)'
         type: boolean
@@ -31,6 +38,7 @@ jobs:
       contents: write
     steps:
       - name: Enable 20GB swap for Full LTO
+        if: ${{ inputs.lto_mode == 'full' }}
         run: |
           set -euo pipefail
           sudo swapoff -a || true
@@ -58,8 +66,9 @@ jobs:
       - name: Load OP11-5.15.180 config
         id: cfg
         run: |
-          CONFIG_JSON=$(jq -c '.' configs/OP11-5.15.180.json)
+          CONFIG_JSON=$(jq -c --arg lto "${{ inputs.lto_mode }}" '.lto = $lto' configs/OP11-5.15.180.json)
           echo "config_json=$CONFIG_JSON" >> "$GITHUB_OUTPUT"
+          echo "Loaded config with lto=${{ inputs.lto_mode }}"
 
       - name: Build OnePlus 11 5.15.180 PureOpt Kernel
         id: build
@@ -95,7 +104,7 @@ jobs:
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: OP11-5.15.180-PureOpt-${{ inputs.optimize_level }}
+          name: OP11-5.15.180-PureOpt-${{ inputs.optimize_level }}-${{ inputs.lto_mode }}
           path: |
             artifacts/*.zip
           if-no-files-found: error
