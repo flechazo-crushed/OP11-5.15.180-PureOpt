@@ -3004,7 +3004,10 @@ runs:
             || { echo "::error::${sym} must remain enabled for the Android app sandbox"; exit 1; }
         done
 
-        REQUIRED_SYMS="CONFIG_KSU ${EXTRA_REQUIRED_SYMS:-}"
+        REQUIRED_SYMS="${EXTRA_REQUIRED_SYMS:-}"
+        if [ "${{ inputs.ksu_type }}" != "NONE" ]; then
+          REQUIRED_SYMS="CONFIG_KSU $REQUIRED_SYMS"
+        fi
         if [ "$AFDO_ON" = true ]; then
           REQUIRED_SYMS="$REQUIRED_SYMS CONFIG_AUTOFDO_CLANG"
         fi
