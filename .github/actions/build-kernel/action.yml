@@ -1225,6 +1225,7 @@ runs:
     # kernel source held constant. No-op on a KernelSU-Next without the defect,
     # and a no-op at runtime wherever CONFIG_CFI_CLANG is off.
     - name: Fix KSU SELinux symbol calls under CFI
+      if: ${{ inputs.ksu_type != 'NONE' }}
       shell: bash
       run: |
         bash "$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/fix_ksu_cfi_symbol_calls.sh"
