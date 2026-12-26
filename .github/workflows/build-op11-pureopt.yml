@@ -41,7 +41,10 @@ jobs:
       - name: Build OnePlus 11 5.15.180 PureOpt Kernel
         id: build
         uses: ./.github/actions/build-kernel
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
           op_config_json: ${{ steps.cfg.outputs.config_json }}
           ksu_type: 'NONE'
           ksu_branch_or_hash: ''
