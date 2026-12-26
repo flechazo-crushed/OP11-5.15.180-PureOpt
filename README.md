@@ -1,194 +1,72 @@
 <div align="center">
 
-# OnePlus · KernelSU Next · NMS · SUSFS
+# OP11-5.15.180-PureOpt
 
-Custom kernels for OnePlus phones and tablets: KernelSU Next root, SUSFS, the BORE and ADIOS schedulers, BBRv3 and critical CVE fixes. NoMount (NMS) is built in too, and stays off unless you install its module.
+**一加 11（SM8550 / `kalama`）个人自用纯净优化内核构建仓库**
 
-**English** | [简体中文](README_zh.md)
+面向日用流畅与游戏稳帧 · 纯净无内置 Root · `-O3` + `ThinLTO` + `Cortex-A715` · **BORE** · **ADIOS** · **LZ4KD** · **BBRv3** · **Re-Kernel**
 
-[![Latest Release](https://img.shields.io/github/v/release/Bouteillepleine/OnePlus-KsuNext_NMS?style=for-the-badge&logo=github&label=Latest%20Release&color=6C4AB6)](https://github.com/Bouteillepleine/OnePlus-KsuNext_NMS/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/Bouteillepleine/OnePlus-KsuNext_NMS/total?style=for-the-badge&logo=icloud&logoColor=white&label=Downloads&color=2E8B57)](https://github.com/Bouteillepleine/OnePlus-KsuNext_NMS/releases)
-[![Build](https://img.shields.io/github/actions/workflow/status/Bouteillepleine/OnePlus-KsuNext_NMS/build-kernel-release.yml?style=for-the-badge&logo=githubactions&logoColor=white&label=Build)](https://github.com/Bouteillepleine/OnePlus-KsuNext_NMS/actions)
-[![SUSFS](https://img.shields.io/badge/SUSFS-v2.4.0-C2410C?style=for-the-badge)](https://gitlab.com/simonpunk/susfs4ksu)
-[![Stars](https://img.shields.io/github/stars/Bouteillepleine/OnePlus-KsuNext_NMS?style=for-the-badge&logo=github&color=E3B341)](https://github.com/Bouteillepleine/OnePlus-KsuNext_NMS/stargazers)
-[![Website](https://img.shields.io/badge/Website-bouteillepleine.github.io-0A7EA4?style=for-the-badge&logo=googlechrome&logoColor=white)](https://bouteillepleine.github.io/)
-
-Based on [WildKernels/OnePlus_KernelSU_SUSFS](https://github.com/WildKernels/OnePlus_KernelSU_SUSFS)
+[![Build OP11 PureOpt](https://img.shields.io/github/actions/workflow/status/flechazo-crushed/OP11-5.15.180-PureOpt/build-op11-pureopt.yml?style=for-the-badge&logo=githubactions&logoColor=white&label=Build)](https://github.com/flechazo-crushed/OP11-5.15.180-PureOpt/actions/workflows/build-op11-pureopt.yml)
+![Device](https://img.shields.io/badge/Device-OnePlus%2011%20(SM8550)-EB0028?style=for-the-badge)
+![Kernel](https://img.shields.io/badge/Kernel-5.15.180%20OKI-2E8B57?style=for-the-badge)
+![Personal Use](https://img.shields.io/badge/Usage-Personal%20Build-6C4AB6?style=for-the-badge)
 
 </div>
 
-> [!WARNING]
-> A custom kernel can break hardware key attestation: Google Wallet tap-to-pay, Play Integrity STRONG and some banking apps may stop working. Unlocking the bootloader wipes your data. Back up your stock `boot.img` and flash at your own risk.
-
-| ⬇️ Download | 📲 Install |
-|---|---|
-| [Download the latest release](https://github.com/Bouteillepleine/OnePlus-KsuNext_NMS/releases/latest)<br>Your device's kernel ZIP and the manager APK | 1. Flash the kernel ZIP with [Kernel Flasher](https://github.com/fatalcoder524/KernelFlasher/releases)<br>2. Install the manager APK<br>3. Reboot<br>Details: [Installation](#installation) |
-
-## What's in a release
-
-| | File | Notes |
-|---|---|---|
-| Kernel | `AK3_<device>_….zip` | One per build. Flash it with Kernel Flasher |
-| Manager | `KernelSU_Next_…-release.apk` | Use this one: a manager from another build won't talk to this kernel |
-| NoMount Suite (optional) | `00_NoMount-Module-vX.Y.Z.zip` | First in Assets. See [NoMount Suite](#nomount-suite-optional) |
-
-**[Download the latest release](https://github.com/Bouteillepleine/OnePlus-KsuNext_NMS/releases/latest)**
-
-## Features
-
-✅ every build · ☑️ some devices · ⚙️ opt-in · – not available
-
-| Feature | 5.10 | 5.15 | 6.1 | 6.6 | 6.12 |
-|---|:-:|:-:|:-:|:-:|:-:|
-| [KernelSU Next root](https://github.com/KernelSU-Next/KernelSU-Next) | ✅ | ✅ | ✅ | ✅ | ✅ |
-| [NoMount Suite](https://github.com/Bouteillepleine/NoMount-Suite) | ⚙️ | ⚙️ | ⚙️ | ⚙️ | ⚙️ |
-| [SUSFS v2.4.0](https://gitlab.com/simonpunk/susfs4ksu) | ✅ | ✅ | ✅ | ✅ | ✅ |
-| [VPNHide](https://github.com/soranerai/vpnhide_next) | ⚙️ | ⚙️ | ⚙️ | ⚙️ | ⚙️ |
-| [Critical CVE fixes](https://github.com/Bouteillepleine/kernel_patches) | 12 | 16 | 20 | 21 | 19 |
-| [BORE CPU scheduler](https://github.com/firelzrd/bore-scheduler) | ✅ | ✅ | ✅ | ✅ | ✅ |
-| [ADIOS I/O scheduler](https://github.com/firelzrd/adios) | ✅ | ✅ | ✅ | ✅ | ✅ |
-| [BBRv3 and ECN (TCP)](https://github.com/google/bbr) | ✅ | ✅ | ✅ | ✅ | ✅ |
-| [WireGuard](https://www.wireguard.com/) | ✅ | ✅ | ✅ | ✅ | ✅ |
-| IP sets, IPv6 NAT, TTL target | ✅ | ✅ | ✅ | ✅ | ✅ |
-| KMI check vs stock | ✅ | ✅ | ✅ | ✅ | ✅ |
-| [BBG LSM](https://github.com/vc-teahouse/Baseband-guard) | ✅ | ✅ | ✅ | ✅ | ⚙️ |
-| HMBIRD scheduler | – | – | – | ✅ | ☑️ |
-| [AutoFDO](https://github.com/google/autofdo) | – | – | – | – | ✅ |
-| [MLGO register allocation](https://github.com/google/ml-compiler-opt) | – | – | ☑️ | ✅ | ✅ |
-| Oryon CPU tuning (`-mcpu=oryon-1`) | – | – | – | ☑️ | ☑️ |
-| [NTSync](https://docs.kernel.org/userspace-api/ntsync.html) | ✅ | ✅ | ✅ | ✅ | ✅ |
-| [Droidspaces](https://github.com/ravindu644/Droidspaces-OSS/releases) | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Extra optimisation patches | ⚙️ | ⚙️ | ⚙️ | ⚙️ | ⚙️ |
-| -O3 build | ⚙️ | ⚙️ | ⚙️ | ⚙️ | ⚙️ |
-| [Re-Kernel module](https://github.com/Sakion-Team/Re-Kernel) | ⚙️ | ⚙️ | ⚙️ | ⚙️ | ⚙️ |
-
-Per-feature notes and how to switch each one off: [docs/features.md](docs/features.md).
-
-- **ADIOS** is 43% faster than mq-deadline on cold app launches under write load. [Benchmark](docs/adios-benchmark.md).
-- **Security**: 25 critical upstream CVE fixes, applied only where the source still lacks them. [List](docs/cve.md).
-
-### Opt-in
-
-| Option | Turn on with |
-|---|---|
-| NoMount Suite | install the `00_` module, see [NoMount Suite](#nomount-suite-optional) |
-| BBG LSM on 6.12 | `bbg` in the device config |
-| Extra optimisation patches | `opt` in the device config |
-| -O3 instead of -O2 | `optimize_level` input |
-| Re-Kernel module, wakes frozen apps for NoActive, Freezeit and similar | `rekernel_module` input |
-
-## Supported devices
-
-<!-- generated by .github/scripts/device_table.py from configs; regenerate when configs change -->
-49 devices, 104 builds.
-
-| Kernel | Devices |
-|---|---|
-| `android16-6.12` | OnePlus 15, OnePlus 15R, OnePlus 15T, OnePlus Ace 6 Ultra, OnePlus Ace 6T, OnePlus Pad 3 Pro, OnePlus Pad 4, OnePlus Pad Lite |
-| `android15-6.6` | OnePlus 13, OnePlus 13S, OnePlus 13T, OnePlus Nord 6, OnePlus Ace 5 Pro, OnePlus Ace 5 Ultra, OnePlus Ace 6, OnePlus Turbo 6, OnePlus Pad 2 (MT6991), OnePlus Pad 2 Pro, OnePlus Pad 3 (SM8750) |
-| `android14-6.1` | OnePlus 12, OnePlus 13R, OnePlus Nord 4, OnePlus Nord CE4 Lite, OnePlus Nord 5, OnePlus Nord CE5, OnePlus Nord CE6, OnePlus Nord CE6 Lite, OnePlus Ace 3 Pro, OnePlus Ace 3V, OnePlus Ace 5, OnePlus Ace 5 Racing, OnePlus Turbo 6V, OnePlus Turbo 6X, OnePlus Pad 2 (SM8650), OnePlus Pad Go 2, OnePlus Pad 3 (MT6897), OnePlus Pad Pro |
-| `android13-5.15` | OnePlus 11, OnePlus 12R, OnePlus Open, OnePlus Nord CE4, OnePlus Ace 2 Pro, OnePlus Ace 3 |
-| `android12-5.10` | OnePlus 10 Pro, OnePlus 11R, OnePlus Nord 3, OnePlus Ace 2, OnePlus Ace 2V, OnePlus Pad (MT6983) |
-
-A kernel ZIP is named `AK3_<device>_<GKI branch>-<kernel version>_<root>_<root build>_NMS_<NoMount version>.zip`, for example `AK3_OP-SNAPDRAGON_android16-6.12.69_KSUN_33749_NMS_1.36.8.zip`.
-
-The builds cover OxygenOS and ColorOS 16 and 17.
-
-### 6.12.69 firmware
-
-On `6.12.69` firmware you can also flash our `android16-6.12.81` or `android16-6.12.92` kernel: `uname -r` still shows `6.12.69-android16-6-g5fd39602326e-ab16372235-4k`, which keeps Play Integrity green. This covers the OnePlus 15, 15T, 15R, Ace 6T, Pad 3 Pro and Pad 4 (`AK3_OP-SNAPDRAGON_…`); the Ace 6 Ultra gets `android16-6.12.69` only.
-
-Each release's `00_DOWNLOADS.md` lists every ZIP with its SHA256.
-
-OnePlus 16 (6.18) testers: see [op16-test-2](https://github.com/Bouteillepleine/OnePlus-KsuNext_NMS/releases/tag/op16-test-2). Warning: 17.0.2.302 raises the TrustZone anti-rollback level. After updating to 302, never flash 301 or older firmware; the 17.0.0.152 EDL package can no longer restore the phone. gbl-root-hawi users should stay on 301.
-
-## Installation
-
-You need an unlocked bootloader, a backup of your stock `boot.img`, and [Kernel Flasher](https://github.com/fatalcoder524/KernelFlasher/releases).
-
-1. From the [latest release](https://github.com/Bouteillepleine/OnePlus-KsuNext_NMS/releases/latest), download your kernel ZIP and one `KernelSU_Next_…-release.apk`.
-2. Flash the kernel ZIP with Kernel Flasher.
-3. Install the manager APK. The `-spoofed_` one is the same app under a random package name, so a package scan finds no known root manager. Use the attached APK: a manager from another build won't talk to this kernel.
-4. Reboot.
-
-KernelSU Next mounts modules only through a metamodule. Without one, root works, but the files modules place under `system/` aren't mounted. Install one metamodule: [NoMount Suite](#nomount-suite-optional) or another of your choice.
-
 > [!NOTE]
-> The spoofed package name changes with each build. Update hiding rules that name it.
+> **自用声明**：本仓库仅供个人学习、研究与自用（当前主力环境为一加 11 移植版 ColorOS 17，对应 `5.15.180` OKI 底包），不提供公开技术支持。刷机有风险，操作前请务必备份当前槽位的 `boot.img`，任何后果需自行承担。
 
-## NoMount Suite (optional)
+---
 
-NoMount Suite is a metamodule. Other metamodules mount module files over the system partitions, and apps can find those mounts. NoMount mounts nothing: the kernel serves module files in place, per file and per app. Rules, per-app hiding and health checks live in its WebUI, inside your manager.
+## 本仓库定制特色
 
-<table>
-  <tr>
-    <td align="center"><a href="https://github.com/Bouteillepleine/OnePlus-KsuNext_NMS/blob/master/docs/screenshots/status.jpg"><img src="https://raw.githubusercontent.com/Bouteillepleine/OnePlus-KsuNext_NMS/master/docs/screenshots/status.jpg" width="155" alt="Status"></a></td>
-    <td align="center"><a href="https://github.com/Bouteillepleine/OnePlus-KsuNext_NMS/blob/master/docs/screenshots/hiding.jpg"><img src="https://raw.githubusercontent.com/Bouteillepleine/OnePlus-KsuNext_NMS/master/docs/screenshots/hiding.jpg" width="155" alt="Hiding"></a></td>
-    <td align="center"><a href="https://github.com/Bouteillepleine/OnePlus-KsuNext_NMS/blob/master/docs/screenshots/rules.jpg"><img src="https://raw.githubusercontent.com/Bouteillepleine/OnePlus-KsuNext_NMS/master/docs/screenshots/rules.jpg" width="155" alt="Rules"></a></td>
-    <td align="center"><a href="https://github.com/Bouteillepleine/OnePlus-KsuNext_NMS/blob/master/docs/screenshots/diagnostics.jpg"><img src="https://raw.githubusercontent.com/Bouteillepleine/OnePlus-KsuNext_NMS/master/docs/screenshots/diagnostics.jpg" width="155" alt="Checks"></a></td>
-    <td align="center"><a href="https://github.com/Bouteillepleine/OnePlus-KsuNext_NMS/blob/master/docs/screenshots/duckdetector.jpg"><img src="https://raw.githubusercontent.com/Bouteillepleine/OnePlus-KsuNext_NMS/master/docs/screenshots/duckdetector.jpg" width="155" alt="Duck Detector"></a></td>
-  </tr>
-  <tr>
-    <td align="center"><sub><b>Status</b></sub></td>
-    <td align="center"><sub><b>Hiding</b></sub></td>
-    <td align="center"><sub><b>Rules</b></sub></td>
-    <td align="center"><sub><b>Checks</b></sub></td>
-    <td align="center"><sub><b>Duck Detector</b></sub></td>
-  </tr>
-</table>
+本项目在 [Bouteillepleine/OnePlus-KsuNext_NMS](https://github.com/Bouteillepleine/OnePlus-KsuNext_NMS) 的构建框架基础上，针对一加 11 日用丝滑与游戏稳帧需求做了定向精简与增强：
 
-1. Download `00_NoMount-Module-vX.Y.Z.zip` from the [latest release](https://github.com/Bouteillepleine/OnePlus-KsuNext_NMS/releases/latest).
-2. In the manager: Modules → Install from storage → the ZIP. If another metamodule is installed, remove it and reboot first.
-3. Reboot, then open NoMount Suite in the manager. The WebUI should show Active.
+| 类别 | 定制内容 |
+| :--- | :--- |
+| **纯净无内置 Root** | 默认关闭 KernelSU Next、SUSFS、NoMount Suite (NMS)、VPNHide 与 NetHunter，保持内核纯净（不干扰用户在 `init_boot` 自行维护的 Root 方案） |
+| **编译与微架构优化** | 启用 **`-O3`**、**`ThinLTO`**（可选 `Full LTO`）、上游 `opt` 优化补丁，并借鉴 Dragonw1nd 为 SM8550 注入 **`-mtune=cortex-a715`** 架构调优 |
+| **CPU / I/O 调度** | 集成 **BORE** CPU 调度器（开机默认启用）与 **ADIOS** 块设备 I/O 调度器 |
+| **LZ4KD 内置 ZRAM** | 提供 `enable_lz4kd` 开关：开启后自动打入 5.15 `lz4kd` 补丁并将 `zram`/`zsmalloc` 编入内核，同时通过内核模块黑名单静默跳过原厂 `zram`、`zsmalloc`、`oplus_bsp_hybridswap_zram`、`oplus_bsp_zsmalloc` 避免冲突 |
+| **网络与安全** | 内置 **BBRv3 + ECN**、WireGuard、IP sets / IPv6 NAT / TTL；同步应用上游 5.15 关键 **CVE 安全修复**、**BBG LSM**、**Droidspaces** 与 **NTSync** |
+| **墓碑支持** | 同步构建与本内核版本完全匹配的 **Re-Kernel**（`rekernel.ko`）模块，适配 NoActive / Freezeit 等墓碑 |
+| **KMI 与刷入适配** | 每次构建强制执行官方 `.180` KMI 符号校验（0 CRC 变更）；AnyKernel3 放开 `do.check_boot_version=0`，方便从其他第三方内核直接覆盖刷入 |
 
-If three boots in a row never finish, NoMount disables itself and the fourth comes up without it.
+---
 
-Without the Suite, the NoMount code in the kernel stays idle.
+## 云编译与参数说明
 
-## Updating and removing
+进入仓库的 **Actions → `Build OP11 5.15.180 PureOpt (C17 Port)` → Run workflow** 即可手动触发编译，支持以下可调参数：
 
-| | |
-|---|---|
-| **Update** | Flash the new kernel ZIP, and NoMount Suite with it if you use it. |
-| **After an OTA** | The update restores the stock kernel, so flash the release again. |
-| **Remove** | If you use NoMount Suite, delete it in the manager and reboot. Then flash your stock `boot.img` (or take an OTA). Files with emoji in the name that an older build saved open on stock only if you rename them first. |
+| 参数 | 默认值 | 说明 |
+| :--- | :---: | :--- |
+| `optimize_level` | `O3` | 编译器优化等级（`O3` / `O2`） |
+| `lto_mode` | `thin` | LTO 模式（`thin` 速度快、免费 Runner 稳定通过；`full` 内存占用极高，可能超出免费 Runner 限制） |
+| `enable_lz4kd` | `true` | 开启后编译 `lz4kd` + 内置 ZRAM 并屏蔽原厂 `hybridswap_zram` 模块；关闭则保留原厂 ZRAM 行为 |
+| `rekernel_module` | `true` | 同步编译配套 `ReKernel_*.zip` |
+| `enable_bore` | `true` | 启用 BORE CPU 调度器 |
+| `enable_adios` | `true` | 启用 ADIOS I/O 调度器 |
 
-## FAQ
+### 产物说明
+- `AK3_OP11_android13-5.15.180_PureOpt_O3[_LZ4KD].zip`：AnyKernel3 内核刷机包（使用 Kernel Flasher 或第三方 Recovery 刷入）
+- `ReKernel_OP11-5.15.180_android13-5.15.zip`：配套 Re-Kernel 模块（需配合 Root 管理器使用）
 
-| Question | Answer |
-|---|---|
-| **Do I need NoMount Suite?** | No. Any metamodule mounts your modules. Pick NoMount Suite if you want no mounts for apps to find, and per-app rules. |
-| **Can I use NoMount Suite on another kernel?** | The `00_` ZIP attached here needs NoMount built into the kernel, as it is in these builds. For other GKI kernels, NoMount Suite ships an `01_` ZIP that loads NoMount as a kernel module; see [its README](https://github.com/Bouteillepleine/NoMount-Suite#supported-kernels). |
-| **Will it pass Play Integrity or my bank?** | A custom kernel may break hardware key attestation (STRONG, Wallet), and nothing here restores it. NoMount Suite only removes the mount signal. Test with your own apps. |
+> [!TIP]
+> 若开启 `enable_lz4kd`，由于 ColorOS 开机后期脚本可能会将 I/O 调度改回 `bfq` 或尝试重置 zRAM，建议搭配自定义开机脚本/模块在系统启动完成后确认 `zram0` 为 `lz4kd`、`sd*` 调度为 `adios`、TCP 拥塞控制为 `bbr3` 以及 `vm/page-cluster=0`。
 
-## Building it yourself
+---
 
-See [docs/building.md](docs/building.md).
+## 致谢与原作者（Credits）
 
-## Credits
+本仓库仅做面向个人设备的整合与配置调整，核心代码、构建系统、补丁与工具链均归属于以下优秀的开源项目与原作者：
 
-| Project | By |
-|---|---|
-| [NoMount Suite](https://github.com/Bouteillepleine/NoMount-Suite) | Contributors, built on [maxsteeel/nomount](https://github.com/maxsteeel/nomount) |
-| [KernelSU Next](https://github.com/KernelSU-Next/KernelSU-Next) | KernelSU Next developers |
-| [SUSFS](https://gitlab.com/simonpunk/susfs4ksu) | simonpunk |
-| [VPNHide Next](https://github.com/soranerai/vpnhide_next) | soranerai, built on [VPNHide](https://github.com/okhsunrog/vpnhide) by okhsunrog; the builds patch in its [kernel backend](https://github.com/soranerai/vpnhide_next_backend) |
-| [AnyKernel3](https://github.com/osm0sis/AnyKernel3) | osm0sis and contributors |
-| [WildKernels/OnePlus_KernelSU_SUSFS](https://github.com/WildKernels/OnePlus_KernelSU_SUSFS) | fatalcoder524, the build framework this is forked from |
-| [OnePlusOSS](https://github.com/OnePlusOSS) | Kernel source |
-| [BORE](https://github.com/firelzrd/bore-scheduler) and [ADIOS](https://github.com/firelzrd/adios) | Masahito Suzuki (firelzrd) |
-| [BBRv3](https://github.com/google/bbr/tree/v3) | Google's BBR team (Neal Cardwell, Yuchung Cheng and others), backported by fatalcoder524 |
-| HMBIRD scheduler | OPlus (Dao Huang), built on sched_ext by Tejun Heo (Meta), ported by luigimak and fatalcoder524 |
-| [Baseband-guard](https://github.com/vc-teahouse/Baseband-guard) | vc-teahouse |
-| [NTSync](https://docs.kernel.org/userspace-api/ntsync.html) | Elizabeth Figura (CodeWeavers), Android backport by [luigimak](https://github.com/luigimak) |
-| [Droidspaces](https://github.com/ravindu644/Droidspaces-OSS) | Ravindu Deshan (ravindu644), KMI-safe SYSVIPC patches by [nullptr-t-oss](https://github.com/nullptr-t-oss) and [lateautumn233](https://github.com/lateautumn233) |
-| Extra optimisation patches | [Sultan Alsawaf](https://github.com/kerneltoast), [Panchajanya1999](https://github.com/Panchajanya1999), [ztc1997](https://github.com/ztc1997), Arjan van de Ven and others |
-| [ZyC Clang](https://github.com/ZyCromerZ/Clang) | ZyCromerZ, the base of [our Clang fork](https://github.com/Bouteillepleine/Clang) used for the Qualcomm 6.1, 6.6 and 6.12 builds |
-| [Re-Kernel](https://github.com/Sakion-Team/Re-Kernel) | Sakion Team |
-| Testing | Community testers and contributors |
-
-To support fatalcoder524, author of the upstream WildKernels framework: [PayPal](https://paypal.me/fatalcoder524), or UPI via [Telegram](https://t.me/anonymous_yolo).
-
-## License
-
-[GPL-2.0](LICENSE), the same license as the kernel. NoMount Suite is a separate project with [its own license](https://github.com/Bouteillepleine/NoMount-Suite).
+- **[Bouteillepleine/OnePlus-KsuNext_NMS](https://github.com/Bouteillepleine/OnePlus-KsuNext_NMS)** — 本仓库直接基于其构建工作流、设备配置、CVE / 优化补丁集与预编译工具链缓存进行定制
+- **[WildKernels/OnePlus_KernelSU_SUSFS](https://github.com/WildKernels/OnePlus_KernelSU_SUSFS)** — 上游基础仓库
+- **[nullptr-t-oss/Dragonw1nd-Kernels](https://github.com/nullptr-t-oss/Dragonw1nd-Kernels)** — 参考 `-mtune=cortex-a715` 等 SM8550 编译优化思路
+- **[ExmikoN/SukiSU_patch](https://github.com/ExmikoN/SukiSU_patch)** — 5.15 内核 `lz4kd` 压缩算法补丁来源
+- **[firelzrd/bore-scheduler](https://github.com/firelzrd/bore-scheduler)** & **[firelzrd/adios](https://github.com/firelzrd/adios)** — BORE CPU 调度器与 ADIOS I/O 调度器
+- **[Sakion-Team/Re-Kernel](https://github.com/Sakion-Team/Re-Kernel)** — Re-Kernel 墓碑唤醒模块
+- **[google/bbr](https://github.com/google/bbr)** — BBRv3 拥塞控制算法
+- **[vc-teahouse/Baseband-guard](https://github.com/vc-teahouse/Baseband-guard)** — BBG LSM 基带保护
+- **[ravindu644/Droidspaces-OSS](https://github.com/ravindu644/Droidspaces-OSS)** — Droidspaces 支持
+- **[osm0sis/AnyKernel3](https://github.com/osm0sis/AnyKernel3)** — AnyKernel3 刷机打包框架
