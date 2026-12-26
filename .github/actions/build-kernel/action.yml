@@ -93,6 +93,11 @@ inputs:
     required: false
     type: string
     default: main
+  enable_lz4kd:
+    description: 'Patch LZ4KD compressor and built-in ZRAM (5.15)'
+    required: false
+    type: boolean
+    default: false
   github_token:
     description: 'GitHub Token'
     required: true
@@ -2684,6 +2689,43 @@ runs:
         echo "✅ ADIOS I/O scheduler setup completed"
         echo "::endgroup::"
 
+    - name: 🔧 Add LZ4KD + Built-in ZRAM
+      if: ${{ inputs.enable_lz4kd == 'true' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "::group::Add LZ4KD + Built-in ZRAM"
+        cd "$COMMON_KERNEL_FOLDER"
+
+        rm -rf /tmp/SukiSU_patch
+        git clone --depth=1 https://github.com/ExmikoN/SukiSU_patch.git /tmp/SukiSU_patch
+
+        cp -r /tmp/SukiSU_patch/other/lz4k/include/linux/* ./include/linux/
+        cp -r /tmp/SukiSU_patch/other/lz4k/lib/* ./lib/
+        cp -r /tmp/SukiSU_patch/other/lz4k/crypto/* ./crypto/
+
+        # Apply lz4kd.patch excluding kernel/module.c (handled by CONFIG_DEBLOAT_VENDOR_MODULES)
+        awk '/^diff .*kernel\/module\.c/{exit} {print}' /tmp/SukiSU_patch/other/lz4k_patch/5.15/lz4kd.patch > /tmp/lz4kd_nomod.patch
+        patch -p1 --ignore-whitespace -F 3 < /tmp/lz4kd_nomod.patch
+        rm -rf /tmp/SukiSU_patch /tmp/lz4kd_nomod.patch
+
+        DEFCONFIG="$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+        sed -i '/^CONFIG_ZSMALLOC=/d; /^CONFIG_ZRAM=/d; /^CONFIG_ZRAM_DEF_COMP/d; /^CONFIG_ZRAM_WRITEBACK/d; /^CONFIG_ZRAM_MEMORY_TRACKING/d' "$DEFCONFIG"
+        cat >> "$DEFCONFIG" <<'EOF'
+        CONFIG_ZSMALLOC=y
+        CONFIG_ZRAM=y
+        CONFIG_ZRAM_WRITEBACK=y
+        CONFIG_ZRAM_MEMORY_TRACKING=y
+        CONFIG_CRYPTO_LZ4K=y
+        CONFIG_CRYPTO_LZ4KD=y
+        CONFIG_ZRAM_DEF_COMP_LZ4KD=y
+        EOF
+        sed -i 's/^        CONFIG_/CONFIG_/' "$DEFCONFIG"
+
+        echo "EXTRA_REQUIRED_SYMS=${EXTRA_REQUIRED_SYMS:-} CONFIG_ZSMALLOC CONFIG_ZRAM CONFIG_CRYPTO_LZ4KD CONFIG_ZRAM_DEF_COMP_LZ4KD" >> "$GITHUB_ENV"
+        echo "✅ LZ4KD + Built-in ZRAM setup completed"
+        echo "::endgroup::"
+
     - name: Build Kernel
       id: build_kernel_step
       shell: bash
@@ -3488,7 +3530,9 @@ runs:
         # omitted when there is no engine to name; SUSFS is an addon on top and
         # its version goes in the release notes and the build summary, not here.
         if [ "${{ inputs.ksu_type }}" = "NONE" ]; then
-          ZIP_NAME="AK3_${ZIP_MODEL}_${KERNEL_FULL_VER}_PureOpt_${{ inputs.optimize_level }}.zip"
+          LZ4KD_TAG=""
+          [ "${{ inputs.enable_lz4kd }}" = "true" ] && LZ4KD_TAG="_LZ4KD"
+          ZIP_NAME="AK3_${ZIP_MODEL}_${KERNEL_FULL_VER}_PureOpt_${{ inputs.optimize_level }}${LZ4KD_TAG}.zip"
         else
           ZIP_NAME="AK3_${ZIP_MODEL}_${KERNEL_FULL_VER}_${{ inputs.ksu_type }}_${KSUVER:-unknown}${NMVER:+_NMS_$NMVER}.zip"
         fi

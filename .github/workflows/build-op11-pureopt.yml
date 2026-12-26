@@ -17,6 +17,10 @@ on:
         options:
           - thin
           - full
+      enable_lz4kd:
+        description: 'Enable LZ4KD + built-in ZRAM (blacklists stock zram/hybridswap modules)'
+        type: boolean
+        default: true
       rekernel_module:
         description: 'Build Re-Kernel module (for NoActive / Freezeit)'
         type: boolean
@@ -66,9 +70,14 @@ jobs:
       - name: Load OP11-5.15.180 config
         id: cfg
         run: |
-          CONFIG_JSON=$(jq -c --arg lto "${{ inputs.lto_mode }}" '.lto = $lto' configs/OP11-5.15.180.json)
+          BLACKLIST=""
+          if [ "${{ inputs.enable_lz4kd }}" = "true" ]; then
+            BLACKLIST="zram,zsmalloc,oplus_bsp_hybridswap_zram,oplus_bsp_zsmalloc"
+          fi
+          CONFIG_JSON=$(jq -c --arg lto "${{ inputs.lto_mode }}" --arg bl "$BLACKLIST" \
+            '.lto = $lto | .blacklist_modules = $bl' configs/OP11-5.15.180.json)
           echo "config_json=$CONFIG_JSON" >> "$GITHUB_OUTPUT"
-          echo "Loaded config with lto=${{ inputs.lto_mode }}"
+          echo "Loaded config with lto=${{ inputs.lto_mode }}, blacklist_modules=$BLACKLIST"
 
       - name: Build OnePlus 11 5.15.180 PureOpt Kernel
         id: build
@@ -95,16 +104,9 @@ jobs:
           ksu_type: 'NONE'
           ksu_branch_or_hash: ''
           optimize_level: ${{ inputs.optimize_level }}
+          enable_lz4kd: ${{ inputs.enable_lz4kd }}
           susfs_ref: 'off'
           rekernel_module: ${{ inputs.rekernel_module }}
           enable_vpnhide: false
           enable_bore: ${{ inputs.enable_bore }}
           enable_adios: ${{ inputs.enable_adios }}
-
-      - name: Upload Artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: OP11-5.15.180-PureOpt-${{ inputs.optimize_level }}-${{ inputs.lto_mode }}
-          path: |
-            artifacts/*.zip
-          if-no-files-found: error
