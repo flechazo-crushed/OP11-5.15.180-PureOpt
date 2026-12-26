@@ -1,0 +1,239 @@
+name: Mirror static toolchains to GitHub Release
+
+permissions:
+  contents: write
+
+on:
+  workflow_dispatch:
+  workflow_call:
+
+jobs:
+  prepare-release:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Ensure Single Prerelease
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          TARGET_REPO="${{ github.repository }}"
+          TAG_NAME="toolchain-cache"
+
+          # Published as a prerelease so forks can fall back to it; a prerelease is never "latest".
+          if gh release view "$TAG_NAME" --repo "$TARGET_REPO" >/dev/null 2>&1; then
+            state="$(gh release view "$TAG_NAME" --repo "$TARGET_REPO" --json isDraft,isPrerelease -q '"\(.isDraft) \(.isPrerelease)"')"
+            if [ "$state" = "false true" ]; then
+              echo "Prerelease '$TAG_NAME' already exists."
+            else
+              echo "Release '$TAG_NAME' is ($state) - publishing it as a prerelease..."
+              gh release edit "$TAG_NAME" --draft=false --prerelease --latest=false --repo "$TARGET_REPO"
+            fi
+          else
+            echo "Release not found. Creating prerelease..."
+            gh release create "$TAG_NAME" \
+              --prerelease \
+              --latest=false \
+              --title "Toolchains Mirror Cache" \
+              --notes "Deduplicated Toolchains for Kernel Build" \
+              --repo "$TARGET_REPO"
+          fi
+
+  generate-mirror-matrix:
+    runs-on: ubuntu-24.04
+    needs: prepare-release
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+      count: ${{ steps.set-matrix.outputs.count }}
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Resolve Unique Projects
+        id: set-matrix
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Shared with clean-up.yml so "which toolchains do we need?" has exactly
+          # one definition: this job uploads that set, the pruner keeps it. When the
+          # two drifted, an age-based prune could delete assets this job still
+          # considers required.
+          python3 .github/scripts/resolve_toolchain_assets.py \
+            --configs-dir configs \
+            --manifests-dir manifests \
+            --format json \
+            --output toolchains.json
+
+          matrix="$(jq -c '.matrix' toolchains.json)"
+          count="$(jq -r '.count' toolchains.json)"
+          failed="$(jq -r '.failed' toolchains.json)"
+
+          {
+            echo "matrix=$matrix"
+            echo "count=$count"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Unique toolchains to mirror: $count (configs that failed to resolve: $failed)"
+
+          if [ "$failed" -gt 0 ]; then
+            jq -r '.failures[] | "::warning::\(.model): \(.error)"' toolchains.json
+          fi
+
+          if [ "$count" -eq 0 ]; then
+            echo "::warning::No toolchain projects found. Mirror job will be skipped."
+          fi
+
+  mirror-to-release:
+    name: mirror (${{ matrix.type_label }}, ${{ matrix.rev }})
+    needs:
+      - prepare-release
+      - generate-mirror-matrix
+    if: ${{ needs.generate-mirror-matrix.outputs.count != '0' }}
+    runs-on: ubuntu-24.04
+
+    strategy:
+      fail-fast: false
+      # CodeLinaro answers too many parallel archive pulls with 429.
+      max-parallel: 3
+      matrix: ${{ fromJSON(needs.generate-mirror-matrix.outputs.matrix) }}
+
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+    steps:
+      - name: Install download tools
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Hosted runners intermittently ship a broken Microsoft/azure-cli apt repo
+          # (packages.microsoft.com "no longer signed"), which makes apt-get update
+          # exit non-zero. Drop those third-party lists so update only hits the valid
+          # Ubuntu repos, and don't let a partial update fail the step.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list \
+                     /etc/apt/sources.list.d/azure-cli.list 2>/dev/null || true
+          sudo apt-get update -qq || true
+          sudo apt-get install -y --no-install-recommends aria2 pigz
+          sudo apt-get clean
+
+      - name: Sync and Upload Toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          TARGET_REPO="${{ github.repository }}"
+          FILENAME="${{ matrix.cache_file }}"
+          DOWNLOAD_URL="${{ matrix.url }}"
+          REV="${{ matrix.rev }}"
+          RELEASE_TAG="toolchain-cache"
+
+          # A sha-keyed asset can never change, so a hit means we are done. A
+          # branch-keyed one (AnyKernel3 tracks a branch, not a sha) keeps its
+          # filename while its contents move, so skipping on a name hit would
+          # freeze it at whatever was mirrored first -- re-fetch and clobber.
+          if [[ "$REV" =~ ^[0-9a-f]{40}$ ]]; then
+            IMMUTABLE=true
+          else
+            IMMUTABLE=false
+            echo "ℹ️  '$REV' is not a commit sha: re-mirroring $FILENAME instead of trusting the cached copy."
+          fi
+
+          echo "🔍 Checking if $FILENAME exists in mirror..."
+
+          # Private repo + draft release: github.com/<repo>/releases/download/<tag>
+          # 404s and the tag is not resolvable anonymously, so query the asset list
+          # via the authenticated gh CLI (which finds drafts by tag_name) instead.
+          CACHED_ASSETS="$(gh release view "$RELEASE_TAG" --repo "$TARGET_REPO" --json assets -q '.assets[].name' 2>/dev/null || true)"
+
+          if grep -qxF "$FILENAME" <<<"$CACHED_ASSETS" || grep -qxF "${FILENAME}.partaa" <<<"$CACHED_ASSETS"; then
+            CACHED=true
+          else
+            CACHED=false
+          fi
+
+          if [ "$IMMUTABLE" = true ] && [ "$CACHED" = true ]; then
+            echo "✅ ${{ matrix.type_label }} revision ${{ matrix.rev }} already cached."
+            exit 0
+          fi
+
+          # A fork starts with an empty mirror; its parent already holds the same
+          # sha-keyed files, so copy them instead of pulling from CodeLinaro.
+          if [ "$IMMUTABLE" = true ]; then
+            PARENT_REPO="$(gh api "repos/$TARGET_REPO" --jq '.parent.full_name // empty' 2>/dev/null || true)"
+            if [ -n "$PARENT_REPO" ]; then
+              PARENT_ASSETS="$(gh release view "$RELEASE_TAG" --repo "$PARENT_REPO" --json assets -q '.assets[].name' 2>/dev/null || true)"
+              mapfile -t PARENT_FILES < <(grep -xE "${FILENAME//./\\.}(\\.part[a-z]{2})?" <<<"$PARENT_ASSETS" || true)
+              if [ "${#PARENT_FILES[@]}" -gt 0 ]; then
+                for f in "${PARENT_FILES[@]}"; do
+                  echo "📥 Copying $f from $PARENT_REPO"
+                  gh release download "$RELEASE_TAG" --repo "$PARENT_REPO" --pattern "$f" --clobber
+                  gh release upload "$RELEASE_TAG" "$f" --clobber --repo "$TARGET_REPO"
+                  rm -f "$f"
+                done
+                echo "✅ Copied from $PARENT_REPO."
+                exit 0
+              fi
+            fi
+          fi
+
+          echo "📥 Downloading ${{ matrix.type_label }} from source..."
+          echo "URL: $DOWNLOAD_URL"
+
+          # aria2c gives up on a 429 at once, so back off and retry here.
+          DL_OK=false
+          for attempt in 1 2 3 4; do
+            if aria2c \
+              -x4 \
+              -s4 \
+              -k1M \
+              --file-allocation=none \
+              --console-log-level=warn \
+              --summary-interval=10 \
+              --retry-wait=10 \
+              --max-tries=5 \
+              --allow-overwrite=true \
+              -o "$FILENAME" \
+              "$DOWNLOAD_URL"; then
+              DL_OK=true
+              break
+            fi
+            if [ "$attempt" -lt 4 ]; then
+              echo "Retrying in $((attempt * 60))s..."
+              sleep $((attempt * 60))
+            fi
+          done
+
+          if [ "$DL_OK" != true ] || [ ! -s "$FILENAME" ]; then
+            if [ "$CACHED" = true ]; then
+              echo "::warning::Could not re-fetch $FILENAME; keeping the copy already in the mirror."
+              exit 0
+            fi
+            echo "::error::Failed to download $FILENAME from $DOWNLOAD_URL"
+            exit 1
+          fi
+
+          FILE_SIZE="$(stat -c%s "$FILENAME")"
+          echo "Downloaded size: $FILE_SIZE bytes"
+
+          MAX_SIZE=2000000000
+
+          if [ "$FILE_SIZE" -gt "$MAX_SIZE" ]; then
+            echo "⚠️ File > 2GB. Splitting..."
+            split -b 1500M -a 2 "$FILENAME" "${FILENAME}.part"
+
+            for part in "${FILENAME}".part*; do
+              echo "📤 Uploading $part..."
+              gh release upload "$RELEASE_TAG" "$part" --clobber --repo "$TARGET_REPO"
+            done
+          else
+            echo "📤 Uploading single file..."
+            gh release upload "$RELEASE_TAG" "$FILENAME" --clobber --repo "$TARGET_REPO"
+          fi
+
+          echo "✅ Upload complete."
+# ci: register on default branch

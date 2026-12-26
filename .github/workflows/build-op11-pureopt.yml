@@ -1,0 +1,61 @@
+name: Build OP11 5.15.180 PureOpt (C17 Port)
+
+on:
+  workflow_dispatch:
+    inputs:
+      optimize_level:
+        description: 'Compiler optimization level'
+        type: choice
+        default: 'O3'
+        options:
+          - O3
+          - O2
+      rekernel_module:
+        description: 'Build Re-Kernel module (for NoActive / Freezeit)'
+        type: boolean
+        default: true
+      enable_bore:
+        description: 'Enable BORE CPU scheduler'
+        type: boolean
+        default: true
+      enable_adios:
+        description: 'Enable ADIOS I/O scheduler'
+        type: boolean
+        default: true
+
+jobs:
+  build-op11-pureopt:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Load OP11-5.15.180 config
+        id: cfg
+        run: |
+          CONFIG_JSON=$(jq -c '.' configs/OP11-5.15.180.json)
+          echo "config_json=$CONFIG_JSON" >> "$GITHUB_OUTPUT"
+
+      - name: Build OnePlus 11 5.15.180 PureOpt Kernel
+        id: build
+        uses: ./.github/actions/build-kernel
+        with:
+          op_config_json: ${{ steps.cfg.outputs.config_json }}
+          ksu_type: 'NONE'
+          ksu_branch_or_hash: ''
+          optimize_level: ${{ inputs.optimize_level }}
+          susfs_ref: 'off'
+          rekernel_module: ${{ inputs.rekernel_module }}
+          enable_vpnhide: false
+          enable_bore: ${{ inputs.enable_bore }}
+          enable_adios: ${{ inputs.enable_adios }}
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: OP11-5.15.180-PureOpt-${{ inputs.optimize_level }}
+          path: |
+            artifacts/*.zip
+          if-no-files-found: error
