@@ -3005,9 +3005,6 @@ runs:
         done
 
         REQUIRED_SYMS="${EXTRA_REQUIRED_SYMS:-}"
-        if [ "${{ inputs.ksu_type }}" != "NONE" ]; then
-          REQUIRED_SYMS="CONFIG_KSU $REQUIRED_SYMS"
-        fi
         if [ "$AFDO_ON" = true ]; then
           REQUIRED_SYMS="$REQUIRED_SYMS CONFIG_AUTOFDO_CLANG"
         fi
