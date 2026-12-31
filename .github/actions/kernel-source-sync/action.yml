@@ -206,10 +206,10 @@ runs:
             start_time = time.time()
             MAX_ATTEMPTS = 3
             for attempt in range(1, MAX_ATTEMPTS + 1):
-                shm_workspace = f"/dev/shm/sync_{hash(name) % 1000000}"
-                if os.path.exists(shm_workspace):
-                    shutil.rmtree(shm_workspace, ignore_errors=True)
-                os.makedirs(shm_workspace, exist_ok=True)
+                import tempfile
+                # Keep large concurrent archives off WSL's memory-backed /dev/shm.
+                staging = os.environ['RUNNER_TEMP'] if os.getenv('OP_SELF_HOSTED') == 'true' else '/dev/shm'
+                shm_workspace = tempfile.mkdtemp(prefix='sync_', dir=staging)
                 
                 print(f"Syncing: {name} -> {path}")
                 print(f"  [PENDING] {name}")

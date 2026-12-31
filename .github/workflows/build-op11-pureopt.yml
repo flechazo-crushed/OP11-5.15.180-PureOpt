@@ -57,6 +57,9 @@ jobs:
   build-op11-pureopt:
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 180
+    env:
+      OP_TOTAL_DEVICES: '1'
+      OP_SELF_HOSTED: ${{ inputs.runner == 'self-hosted' && 'true' || 'false' }}
     permissions:
       contents: write
     steps:
@@ -73,6 +76,30 @@ jobs:
             libelf-dev libssl-dev libncurses-dev zlib1g-dev liblz4-tool \
             libxml2-utils rsync unzip dwarves file python3 ccache jq bc dos2unix kmod libdw-dev elfutils pigz
           sudo apt-get clean
+
+      - name: Check self-hosted prerequisites
+        if: ${{ inputs.runner == 'self-hosted' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          free -h
+          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP" /tmp
+          missing=()
+          for tool in git curl make gcc g++ flex bison bc perl python patch cpio aria2c pigz tar xz bzip2 zip unzip gawk jq ccache rsync file pahole lz4 xmllint dos2unix modinfo; do
+            command -v "$tool" >/dev/null || missing+=("$tool")
+          done
+          python -c 'import requests' || missing+=(python3-requests)
+          for pkg in libelf-dev libssl-dev zlib1g-dev libdw-dev; do
+            dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -qx 'install ok installed' || missing+=("$pkg")
+          done
+          if ((${#missing[@]})); then
+            echo "::error::Missing commands or packages: ${missing[*]}"
+            exit 1
+          fi
+          mkdir -p /tmp/.ccache
+          for dir in /tmp/.ccache "$RUNNER_TEMP" "$GITHUB_WORKSPACE"; do
+            [[ -w "$dir" && -x "$dir" ]] || { echo "::error::Cannot use $dir"; exit 1; }
+          done
 
       - name: Load OP11-5.15.180 config
         id: cfg

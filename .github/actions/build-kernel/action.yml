@@ -2384,6 +2384,10 @@ runs:
         missing=()
         for t in zstd xxd; do command -v "$t" >/dev/null 2>&1 || missing+=("$t"); done
         if [ ${#missing[@]} -gt 0 ]; then
+          if [[ ${OP_SELF_HOSTED:-false} == true ]]; then
+            echo "::error::Missing overlay tools: ${missing[*]}"
+            exit 1
+          fi
           sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}"
         fi
         cd "$COMMON_KERNEL_FOLDER"
@@ -2853,7 +2857,10 @@ runs:
         if [ "$KERNEL_VER" = 6.18 ]; then export RUSTC_FORCE_RUSTC_VERSION=rustc-android; fi
         
         echo '#!/bin/bash' > "$COMMON_KERNEL_FOLDER/ld-wrapper"
-        echo 'ld.lld "$@" --thinlto-jobs=$(nproc --all) ${NMS_LD_MLLVM:-}' >> "$COMMON_KERNEL_FOLDER/ld-wrapper"
+        if [[ $BUILD_ARG_OP_LTO == thin ]]; then
+          echo 'set -- "$@" --thinlto-jobs=$(nproc --all)' >> "$COMMON_KERNEL_FOLDER/ld-wrapper"
+        fi
+        echo 'exec ld.lld "$@" ${NMS_LD_MLLVM:-}' >> "$COMMON_KERNEL_FOLDER/ld-wrapper"
         chmod +x "$COMMON_KERNEL_FOLDER/ld-wrapper"
         
         KERNEL_BUILD_DATE=$(date -u)
@@ -3108,6 +3115,13 @@ runs:
             --set-str MEMCOMP_DEFAULT_COMPRESSOR "$mc_algo"
         fi
         make LD="$COMMON_KERNEL_FOLDER/ld-wrapper" HOSTLD="$COMMON_KERNEL_FOLDER/ld-wrapper" O="$OUT" olddefconfig
+        if [[ $BUILD_ARG_OP_LTO == full ]]; then
+          grep '^CONFIG_LTO' "$OUT/.config" || true
+          if ! grep -Fxq 'CONFIG_LTO_CLANG_FULL=y' "$OUT/.config" || grep -Fxq 'CONFIG_LTO_CLANG_THIN=y' "$OUT/.config"; then
+            echo '::error::Full LTO requested but not selected after olddefconfig'
+            exit 1
+          fi
+        fi
         if [ "${BUILD_ARG_ENABLE_MEMCOMP}" = true ]; then
           grep -E 'CONFIG_(64BIT|MMU|SWAP|MIGRATION|CRYPTO|CRYPTO_LZ4|CRYPTO_LZ4KD|LZ4KD_COMPRESS|LZ4KD_DECOMPRESS|CRYPTO_ZSTD|ZSMALLOC|ZRAM|ZSWAP|MEMCOMP|MEMCOMP_DEBUG_STATS|MEMCOMP_DEFAULT_COMPRESSOR)(=| )' "$OUT/.config" || true
           if ! grep -qx 'CONFIG_MEMCOMP=y' "$OUT/.config" ||
