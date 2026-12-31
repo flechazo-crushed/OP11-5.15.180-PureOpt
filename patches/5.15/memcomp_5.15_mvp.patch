@@ -230,10 +230,10 @@ index d52f25b29..10cf77b97 100644
  			nr_swap--;
 diff --git a/mm/memcomp.c b/mm/memcomp.c
 new file mode 100644
-index 000000000..742bcd190
+index 000000000..2f22339f5
 --- /dev/null
 +++ b/mm/memcomp.c
-@@ -0,0 +1,692 @@
+@@ -0,0 +1,699 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * memcomp - in-memory compressed backing store for reclaimed anonymous pages
@@ -835,6 +835,10 @@ index 000000000..742bcd190
 +	u64 compressed = atomic64_read(&mc_compressed_bytes);
 +	u64 pool_bytes = mc_pool ? (u64)zs_get_total_pages(mc_pool) * PAGE_SIZE : 0;
 +
++	/* Scene reads stat as three space-separated byte counts. */
++	if (!strcmp(attr->attr.name, "stat"))
++		return sysfs_emit(buf, "%llu %llu %llu\n", logical, compressed, pool_bytes);
++
 +	return sysfs_emit(buf,
 +			  "logical_bytes %llu\n"
 +			  "compressed_bytes %llu\n"
@@ -850,11 +854,14 @@ index 000000000..742bcd190
 +			  atomic64_read(&mc_failed_pages));
 +}
 +static struct kobj_attribute stat_attr = __ATTR_RO(stat);
++static struct kobj_attribute stat_detail_attr =
++	__ATTR(stat_detail, 0444, stat_show, NULL);
 +
 +static struct attribute *mc_attrs[] = {
 +	&enabled_attr.attr,
 +	&compressor_attr.attr,
 +	&stat_attr.attr,
++	&stat_detail_attr.attr,
 +	NULL,
 +};
 +
