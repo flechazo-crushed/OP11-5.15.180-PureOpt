@@ -237,10 +237,10 @@ index d52f25b29..10cf77b97 100644
  			nr_swap--;
 diff --git a/mm/memcomp.c b/mm/memcomp.c
 new file mode 100644
-index 000000000..e39574bbb
+index 000000000..dfef6df9c
 --- /dev/null
 +++ b/mm/memcomp.c
-@@ -0,0 +1,821 @@
+@@ -0,0 +1,1128 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * memcomp - in-memory compressed backing store for reclaimed anonymous pages
@@ -258,6 +258,13 @@ index 000000000..e39574bbb
 +
 +#include <linux/atomic.h>
 +#include <linux/ktime.h>
++#include <linux/delay.h>
++#include <linux/freezer.h>
++#include <linux/hash.h>
++#include <linux/kthread.h>
++#include <linux/pagewalk.h>
++#include <linux/sched/mm.h>
++#include <linux/sched/signal.h>
 +#include <linux/crypto.h>
 +#include <linux/highmem.h>
 +#include <linux/init.h>
@@ -983,7 +990,301 @@ index 000000000..e39574bbb
 +static struct kobj_attribute events_attr = __ATTR_RO(events);
 +#endif
 +
++/* Proactive reclaim only. Never queue a fault, a locked page or a migration PTE. */
++#define MC_BATCH 32
++#define MC_SCAN 2048
++#define MC_VMAS 64
++#define MC_LEASE_NS (15ULL * NSEC_PER_SEC)
++
++enum mc_mode { MC_PAUSE, MC_INTERACTIVE, MC_IDLE };
++static DEFINE_MUTEX(mc_policy_lock);
++static DECLARE_WAIT_QUEUE_HEAD(mc_wait);
++static unsigned int mc_mode;
++static u64 mc_deadline;
++static bool mc_async, mc_worker_ready;
++static atomic64_t mc_scanned, mc_selected, mc_freed, mc_batches;
++
++static unsigned int mc_policy(void)
++{
++	unsigned int mode = MC_PAUSE;
++
++	mutex_lock(&mc_policy_lock);
++	if (ktime_get_boottime_ns() >= mc_deadline)
++		WRITE_ONCE(mc_mode, MC_PAUSE);
++	else if (mc_async && memcomp_enabled())
++		mode = mc_mode;
++	mutex_unlock(&mc_policy_lock);
++	return mode;
++}
++
++static ssize_t async_enabled_show(struct kobject *k, struct kobj_attribute *a, char *buf)
++{
++	return sysfs_emit(buf, "%u\n", READ_ONCE(mc_async));
++}
++
++static ssize_t async_enabled_store(struct kobject *k, struct kobj_attribute *a,
++				   const char *buf, size_t count)
++{
++	bool enable;
++
++	if (kstrtobool(buf, &enable))
++		return -EINVAL;
++	if (enable && !READ_ONCE(mc_worker_ready))
++		return -ENODEV;
++	mutex_lock(&mc_policy_lock);
++	WRITE_ONCE(mc_async, enable);
++	if (!enable)
++		WRITE_ONCE(mc_mode, MC_PAUSE);
++	mutex_unlock(&mc_policy_lock);
++	wake_up(&mc_wait);
++	return count;
++}
++static struct kobj_attribute async_enabled_attr = __ATTR_RW(async_enabled);
++
++/* A lost userspace controller must not leave screen-off reclaim running. */
++static ssize_t proactive_mode_show(struct kobject *k, struct kobj_attribute *a, char *buf)
++{
++	return sysfs_emit(buf, "%u\n", mc_policy());
++}
++
++static ssize_t proactive_mode_store(struct kobject *k, struct kobj_attribute *a,
++				    const char *buf, size_t count)
++{
++	unsigned int mode;
++
++	if (kstrtouint(buf, 10, &mode) || mode > MC_IDLE)
++		return -EINVAL;
++	mutex_lock(&mc_policy_lock);
++	WRITE_ONCE(mc_mode, mode);
++	mc_deadline = ktime_get_boottime_ns() + MC_LEASE_NS;
++	mutex_unlock(&mc_policy_lock);
++	wake_up(&mc_wait);
++	return count;
++}
++static struct kobj_attribute proactive_mode_attr = __ATTR_RW(proactive_mode);
++
++static ssize_t proactive_stat_show(struct kobject *k, struct kobj_attribute *a, char *buf)
++{
++	return sysfs_emit(buf, "scanned_ptes %lld\nisolated_pages %lld\n"
++			  "reclaimed_pages %lld\nbatches %lld\n",
++			  atomic64_read(&mc_scanned), atomic64_read(&mc_selected),
++			  atomic64_read(&mc_freed), atomic64_read(&mc_batches));
++}
++static struct kobj_attribute proactive_stat_attr = __ATTR_RO(proactive_stat);
++
++struct mc_scan {
++	struct list_head pages;
++	unsigned int scanned, taken;
++	unsigned long next;
++};
++
++/* Called with mmap_read_lock; leave young bits and large mappings alone. */
++static int mc_scan_pmd(pmd_t *pmd, unsigned long addr, unsigned long end,
++		       struct mm_walk *walk)
++{
++	struct mc_scan *scan = walk->private;
++	spinlock_t *ptl;
++	pte_t *base, *pte;
++
++	walk->action = ACTION_CONTINUE;
++	if (pmd_devmap_trans_unstable(pmd) || pmd_leaf(*pmd))
++		return 0;
++	base = pte = pte_offset_map_lock(walk->mm, pmd, addr, &ptl);
++	for (; addr < end && scan->taken < MC_BATCH; addr += PAGE_SIZE, pte++) {
++		pte_t entry = READ_ONCE(*pte);
++		struct page *page;
++
++		scan->scanned++;
++		if (!pte_present(entry) || pte_young(entry) || pte_special(entry) ||
++		    pte_protnone(entry))
++			continue;
++#ifdef CONFIG_CONT_PTE_HUGEPAGE
++		if (pte_cont(entry))
++			continue;
++#endif
++		page = vm_normal_page(walk->vma, addr, entry);
++		if (!page || PageCompound(page) || !PageAnon(page) || PageKsm(page) ||
++		    !PageSwapBacked(page) || PageSwapCache(page) || PageReferenced(page) ||
++		    PageActive(page) || PageMlocked(page) || PageUnevictable(page) ||
++		    page_mapcount(page) != 1 || page_maybe_dma_pinned(page))
++			continue;
++		if (!isolate_lru_page(page)) {
++			list_add_tail(&page->lru, &scan->pages);
++			scan->taken++;
++		}
++	}
++	pte_unmap_unlock(base, ptl);
++	if (scan->taken < MC_BATCH)
++		return 0;
++	scan->next = addr;
++	return 1;
++}
++
++static const struct mm_walk_ops mc_walk_ops = { .pmd_entry = mc_scan_pmd };
++
++/* Android cached apps only. Recheck after dropping the mmap lock. */
++static bool mc_cached(struct task_struct *p)
++{
++	return pid_alive(p) && !(READ_ONCE(p->flags) & (PF_KTHREAD | PF_EXITING)) &&
++		__kuid_val(task_uid(p)) % 100000 >= 10000 &&
++		READ_ONCE(p->signal->oom_score_adj) >= 900;
++}
++
++static struct task_struct *mc_next_app(pid_t after)
++{
++	struct task_struct *p, *best = NULL;
++	pid_t id = INT_MAX;
++
++	rcu_read_lock();
++	for_each_process(p) {
++		pid_t pid = task_pid_nr(p);
++
++		if (pid > after && pid < id && mc_cached(p)) {
++			best = p;
++			id = pid;
++		}
++	}
++	if (best)
++		get_task_struct(best);
++	rcu_read_unlock();
++	return best;
++}
++
++static unsigned int mc_reclaim_slice(struct task_struct *p, unsigned long *pos,
++				     unsigned int mode)
++{
++	struct mm_struct *mm = get_task_mm(p);
++	struct mc_scan scan = { .pages = LIST_HEAD_INIT(scan.pages) };
++	struct mem_cgroup *cg;
++	struct vm_area_struct *vma;
++	unsigned int left = MC_SCAN, vmas = MC_VMAS, freed = 0;
++	unsigned long addr = *pos;
++
++	*pos = 0;
++	if (!mm)
++		return 0;
++	cg = get_mem_cgroup_from_mm(mm);
++	if ((cg && (mem_cgroup_below_low(cg) || mem_cgroup_below_min(cg) ||
++		    !mem_cgroup_swappiness(cg))) || !mmap_read_trylock(mm))
++		goto out;
++	for (vma = find_vma(mm, addr); vma && left && vmas; vma = vma->vm_next) {
++		unsigned long end;
++		int ret;
++
++		vmas--;
++		addr = max(addr, vma->vm_start);
++		*pos = vma->vm_end;
++		if (!vma_is_anonymous(vma) || !(vma->vm_flags & VM_READ) ||
++		    (vma->vm_flags & (VM_LOCKED | VM_SHARED | VM_SPECIAL | VM_HUGETLB |
++				      VM_UFFD_MISSING | VM_UFFD_WP | VM_UFFD_MINOR)))
++			continue;
++		end = min(vma->vm_end, addr + (unsigned long)left * PAGE_SIZE);
++		left -= (end - addr) >> PAGE_SHIFT;
++		ret = walk_page_range(mm, addr, end, &mc_walk_ops, &scan);
++		*pos = ret ? scan.next : end;
++		if (ret || end < vma->vm_end)
++			break;
++	}
++	if (!vma)
++		*pos = 0;
++	mmap_read_unlock(mm);
++	atomic64_add(scan.scanned, &mc_scanned);
++	atomic64_add(scan.taken, &mc_selected);
++	if (scan.taken && mc_policy() == mode && mc_cached(p) &&
++	    READ_ONCE(p->mm) == mm && memcomp_anon_reclaim_enabled()) {
++		atomic64_inc(&mc_batches);
++		freed = reclaim_pages(&scan.pages);
++		atomic64_add(freed, &mc_freed);
++	}
++	while (!list_empty(&scan.pages)) {
++		struct page *page = list_first_entry(&scan.pages, struct page, lru);
++
++		list_del(&page->lru);
++		putback_lru_page(page);
++	}
++out:
++	mem_cgroup_put(cg);
++	mmput_async(mm);
++	return freed;
++}
++
++static int mc_worker(void *unused)
++{
++	/* Worker-private hints only; no task, mm or page references across sleeps. */
++	static struct {
++		pid_t pid;
++		unsigned long pos;
++	} hints[256];
++	unsigned int index;
++	unsigned int prev = 0, slices = 0, misses = 0;
++	pid_t after = 0, pid;
++	bool active = false;
++
++	set_user_nice(current, 19);
++	set_freezable();
++	while (!kthread_should_stop()) {
++		struct task_struct *p;
++		unsigned int mode, low, delay = 2000;
++		long available;
++		unsigned long total;
++
++		wait_event_freezable(mc_wait, kthread_should_stop() ||
++				      (READ_ONCE(mc_async) && READ_ONCE(mc_mode)));
++		if (kthread_should_stop())
++			break;
++		mode = mc_policy();
++		if (mode != prev)
++			active = false;
++		prev = mode;
++		if (!mode || !READ_ONCE(vm_swappiness) || !memcomp_anon_reclaim_enabled())
++			goto sleep;
++		total = totalram_pages();
++		available = si_mem_available();
++		low = mode == MC_IDLE ? 50 : 30;
++		/* Yield to ordinary reclaim in emergencies. Hysteresis: 5 points. */
++		if (available < (long)(total / 10) ||
++		    available >= (long)(total * (low + (active ? 5 : 0)) / 100) ||
++		    zs_get_total_pages(mc_pool) >= total / 8) {
++			active = false;
++			goto sleep;
++		}
++		active = true;
++		p = mc_next_app(after);
++		if (!p) {
++			after = 0;
++			slices = 0;
++			goto sleep;
++		}
++		pid = task_pid_nr(p);
++		index = hash_32(pid, 8);
++		if (hints[index].pid != pid) {
++			hints[index].pid = pid;
++			hints[index].pos = 0;
++		}
++		if (mc_reclaim_slice(p, &hints[index].pos, mode))
++			misses = 0;
++		else
++			misses++;
++		put_task_struct(p);
++		if (!hints[index].pos || ++slices >= 8) {
++			after = pid;
++			slices = 0;
++		}
++		if (misses >= 8)
++			misses = 0;
++		else
++			delay = mode == MC_IDLE ? 64 : 250;
++sleep:
++		msleep_interruptible(delay);
++		try_to_freeze();
++	}
++	return 0;
++}
++
 +static struct attribute *mc_attrs[] = {
++	&async_enabled_attr.attr,
++	&proactive_mode_attr.attr,
++	&proactive_stat_attr.attr,
 +#ifdef CONFIG_MEMCOMP_DEBUG_STATS
 +	&events_attr.attr,
 +#endif
@@ -1034,8 +1335,14 @@ index 000000000..e39574bbb
 +
 +	mc_kobj = kobject_create_and_add("memcomp", mm_kobj);
 +	if (mc_kobj) {
-+		if (sysfs_create_group(mc_kobj, &mc_attr_group))
++		if (sysfs_create_group(mc_kobj, &mc_attr_group)) {
 +			pr_warn("failed to create sysfs attributes\n");
++			kobject_put(mc_kobj);
++		} else if (IS_ERR(kthread_run(mc_worker, NULL, "kcompressd"))) {
++			pr_warn("proactive worker unavailable; demand reclaim only\n");
++		} else {
++			WRITE_ONCE(mc_worker_ready, true);
++		}
 +	}
 +
 +	smp_store_release(&mc_ready, true);
