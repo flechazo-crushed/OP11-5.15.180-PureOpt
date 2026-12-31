@@ -45,31 +45,26 @@ on:
         description: 'Enable ADIOS I/O scheduler'
         type: boolean
         default: true
+      runner:
+        description: 'Build runner (ubuntu-24.04 = GitHub cloud, self-hosted = your PC)'
+        type: choice
+        default: 'ubuntu-24.04'
+        options:
+          - ubuntu-24.04
+          - self-hosted
 
 jobs:
   build-op11-pureopt:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 180
     permissions:
       contents: write
     steps:
-      - name: Enable 20GB swap for Full LTO
-        if: ${{ inputs.lto_mode == 'full' }}
-        run: |
-          set -euo pipefail
-          sudo swapoff -a || true
-          sudo rm -f /swapfile
-          sudo fallocate -l 20G /swapfile
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
-          sudo sysctl -w vm.swappiness=10
-          free -h
-
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install build dependencies
+        if: ${{ inputs.runner != 'self-hosted' }}
         run: |
           set -euo pipefail
           sudo apt-get update -qq
