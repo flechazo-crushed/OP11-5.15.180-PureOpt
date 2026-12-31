@@ -237,7 +237,7 @@ index d52f25b29..10cf77b97 100644
  			nr_swap--;
 diff --git a/mm/memcomp.c b/mm/memcomp.c
 new file mode 100644
-index 000000000..dfef6df9c
+index 000000000..59df2a99e
 --- /dev/null
 +++ b/mm/memcomp.c
 @@ -0,0 +1,1128 @@
@@ -1240,7 +1240,7 @@ index 000000000..dfef6df9c
 +			goto sleep;
 +		total = totalram_pages();
 +		available = si_mem_available();
-+		low = mode == MC_IDLE ? 50 : 30;
++		low = mode == MC_IDLE ? 55 : 40;
 +		/* Yield to ordinary reclaim in emergencies. Hysteresis: 5 points. */
 +		if (available < (long)(total / 10) ||
 +		    available >= (long)(total * (low + (active ? 5 : 0)) / 100) ||
