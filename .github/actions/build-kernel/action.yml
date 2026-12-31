@@ -416,9 +416,14 @@ runs:
         echo "Creating folder for configuration: $CONFIG"
         mkdir -p "$CONFIG"
         echo "CONFIG=$CONFIG" >> "$GITHUB_ENV"
-        REPO="/usr/local/bin/repo"
+        REPO="$(command -v repo 2>/dev/null || echo /usr/local/bin/repo)"
         if [ ! -x "$REPO" ]; then
-          curl -s https://storage.googleapis.com/git-repo-downloads/repo -o "$REPO"
+          if [ -w /usr/local/bin ]; then
+            REPO="/usr/local/bin/repo"
+          else
+            REPO="${RUNNER_TEMP:-/tmp}/repo"
+          fi
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$REPO"
           chmod +x "$REPO"
         fi
         echo "REPO=$REPO" >> "$GITHUB_ENV"
