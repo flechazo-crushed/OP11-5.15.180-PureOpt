@@ -104,10 +104,10 @@ inputs:
     type: boolean
     default: false
   memcomp_compressor:
-    description: 'Default compressor for memcomp (lz4 or zstd)'
+    description: 'Default compressor for memcomp (lz4kd, lz4 or zstd)'
     required: false
     type: string
-    default: 'lz4'
+    default: 'lz4kd'
   github_token:
     description: 'GitHub Token'
     required: true
@@ -2739,6 +2739,8 @@ runs:
     - name: 🧪 Add memcomp 5.15 MVP (Experimental)
       if: ${{ inputs.enable_memcomp == 'true' }}
       shell: bash
+      env:
+        MC_ALGO: ${{ inputs.memcomp_compressor }}
       run: |
         set -euo pipefail
         echo "::group::Add memcomp 5.15 MVP"
@@ -2754,18 +2756,32 @@ runs:
         fi
         git apply "$PATCH_FILE"
 
-        DEFCONFIG="$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
-        sed -i '/^CONFIG_ZSMALLOC=/d; /^CONFIG_ZRAM=/d; /^# CONFIG_ZRAM is not set/d; /^CONFIG_ZSWAP=/d; /^# CONFIG_ZSWAP is not set/d; /^CONFIG_MEMCOMP/d' "$DEFCONFIG"
-        {
-          echo "# CONFIG_ZRAM is not set"
-          echo "# CONFIG_ZSWAP is not set"
-          echo "CONFIG_ZSMALLOC=y"
-          echo "CONFIG_MEMCOMP=y"
-          echo "CONFIG_MEMCOMP_DEFAULT_COMPRESSOR=\"${{ inputs.memcomp_compressor }}\""
-        } >> "$DEFCONFIG"
-
+        case "$MC_ALGO" in
+          lz4kd)
+            # Install only the codec and Crypto API, not ZRAM or module hooks.
+            kd=$(mktemp -d)
+            trap 'rm -rf "$kd"' EXIT
+            rev=d691938896c4813bc093571ec0387d89180f19d2
+            curl -fsSL --retry 3 "https://codeload.github.com/ExmikoN/SukiSU_patch/tar.gz/$rev" |
+              tar xz -C "$kd" --strip-components=2 --wildcards '*/other/lz4k/*' '*/other/lz4k_patch/5.15/lz4kd.patch'
+            cp "$kd/lz4k/include/linux/lz4kd.h" include/linux/
+            cp -r "$kd/lz4k/lib/lz4kd" lib/
+            cp "$kd/lz4k/crypto/lz4kd.c" crypto/
+            awk '/^diff / { keep = ($3 ~ /^a\/(lib|crypto)\//) } keep' "$kd/lz4k_patch/5.15/lz4kd.patch" |
+              patch --batch --forward -p1 --ignore-whitespace -F 3
+            EXTRA_REQUIRED_SYMS="${EXTRA_REQUIRED_SYMS:-} CONFIG_LZ4KD_COMPRESS CONFIG_LZ4KD_DECOMPRESS"
+            ;;
+          lz4|zstd) ;;
+          *) echo "::error::Unsupported MEMCOMP compressor"; exit 1 ;;
+        esac
+        # Keep the initial GKI config and final olddefconfig in sync.
+        scripts/config --file arch/arm64/configs/gki_defconfig \
+          -e SWAP -e MIGRATION -e CRYPTO -e "CRYPTO_${MC_ALGO^^}" \
+          -e ZSMALLOC -d ZRAM -d ZSWAP -e MEMCOMP \
+          --set-str MEMCOMP_DEFAULT_COMPRESSOR "$MC_ALGO"
+        echo "MC_BUILD_ALGO=$MC_ALGO" >> "$GITHUB_ENV"
         echo "EXTRA_REQUIRED_SYMS=${EXTRA_REQUIRED_SYMS:-} CONFIG_ZSMALLOC CONFIG_MEMCOMP" >> "$GITHUB_ENV"
-        echo "✅ memcomp 5.15 MVP setup completed (compressor=${{ inputs.memcomp_compressor }})"
+        echo "✅ memcomp 5.15 MVP setup completed (compressor=$MC_ALGO)"
         echo "::endgroup::"
 
     - name: Build Kernel
@@ -3063,7 +3079,23 @@ runs:
           scripts/config --file "$OUT/.config" -d "$sym" 2>/dev/null || true
         done
 
+        if [ "${{ inputs.enable_memcomp }}" = true ]; then
+          mc_algo="${MC_BUILD_ALGO:?MEMCOMP setup step did not run}"
+          scripts/config --file "$OUT/.config" -e SWAP -e MIGRATION -e CRYPTO \
+            -e "CRYPTO_${mc_algo^^}" -e ZSMALLOC -d ZRAM -d ZSWAP -e MEMCOMP \
+            --set-str MEMCOMP_DEFAULT_COMPRESSOR "$mc_algo"
+        fi
         make LD="$COMMON_KERNEL_FOLDER/ld-wrapper" HOSTLD="$COMMON_KERNEL_FOLDER/ld-wrapper" O="$OUT" olddefconfig
+        if [ "${{ inputs.enable_memcomp }}" = true ]; then
+          grep -E 'CONFIG_(64BIT|MMU|SWAP|MIGRATION|CRYPTO|CRYPTO_LZ4|CRYPTO_ZSTD|ZSMALLOC|ZRAM|ZSWAP|MEMCOMP|MEMCOMP_DEFAULT_COMPRESSOR)(=| )' "$OUT/.config" || true
+          if ! grep -qx 'CONFIG_MEMCOMP=y' "$OUT/.config" ||
+             ! grep -qx "CONFIG_CRYPTO_${mc_algo^^}=y" "$OUT/.config" ||
+             ! grep -Fxq "CONFIG_MEMCOMP_DEFAULT_COMPRESSOR=\"$mc_algo\"" "$OUT/.config" ||
+             grep -Eq '^CONFIG_(ZRAM|ZSWAP)=[ym]' "$OUT/.config"; then
+            echo "::error::Invalid MEMCOMP configuration after olddefconfig (see dependencies above)"
+            exit 1
+          fi
+        fi
 
         # AFTER olddefconfig, not before. drivers/nfc/oplus_nfc calls get_project()
         # and get_Operator_Version(), which live in the vendor modules tree and build

@@ -42,7 +42,9 @@
 | :--- | :---: | :--- |
 | `optimize_level` | `O3` | 编译器优化等级（`O3` / `O2`） |
 | `lto_mode` | `thin` | LTO 模式（`thin` 速度快、免费 Runner 稳定通过；`full` 内存占用极高，可能超出免费 Runner 限制） |
-| `enable_lz4kd` | `true` | 开启后编译 `lz4kd` + 内置 ZRAM 并屏蔽原厂 `hybridswap_zram` 模块；关闭则保留原厂 ZRAM 行为 |
+| `enable_lz4kd` | `true` | 开启后编译 `lz4kd` + 内置 ZRAM 并屏蔽原厂 `hybridswap_zram` 模块；关闭且未启用 MEMCOMP 时保留原厂 ZRAM 行为 |
+| `enable_memcomp` | `false` | 实验性匿名页内存压缩，启用时须将 `enable_lz4kd` 设为 `false`，不加载 ZRAM |
+| `memcomp_compressor` | `lz4kd` | MEMCOMP 独立压缩算法，可选 `lz4kd`、`lz4`、`zstd` |
 | `rekernel_module` | `true` | 同步编译配套 `ReKernel_*.zip` |
 | `enable_bore` | `true` | 启用 BORE CPU 调度器 |
 | `enable_adios` | `true` | 启用 ADIOS I/O 调度器 |

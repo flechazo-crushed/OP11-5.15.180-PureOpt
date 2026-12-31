@@ -154,7 +154,7 @@ index d356ab404..bee5da85c 100644
  {
  	return swp_type(entry) >= MAX_SWAPFILES;
 diff --git a/mm/Kconfig b/mm/Kconfig
-index 873432806..11dbadaad 100644
+index 873432806..0cda78988 100644
 --- a/mm/Kconfig
 +++ b/mm/Kconfig
 @@ -1006,4 +1006,22 @@ config CONT_PTE_HUGEPAGE_64K_ZRAM
@@ -163,8 +163,8 @@ index 873432806..11dbadaad 100644
  
 +config MEMCOMP
 +	bool "In-memory compressed backing store for reclaimed pages (memcomp)"
-+	depends on 64BIT && SWAP && MMU && ZSMALLOC=y && !ZRAM && !ZSWAP
-+	select CRYPTO
++	depends on 64BIT && SWAP && MMU && MIGRATION && CRYPTO
++	depends on ZSMALLOC=y && ZRAM=n && !ZSWAP
 +	help
 +	  Compress reclaimed anonymous pages directly in memory using zsmalloc
 +	  without a swap block device, replacing page table entries with
@@ -230,10 +230,10 @@ index d52f25b29..10cf77b97 100644
  			nr_swap--;
 diff --git a/mm/memcomp.c b/mm/memcomp.c
 new file mode 100644
-index 000000000..38a397bf2
+index 000000000..742bcd190
 --- /dev/null
 +++ b/mm/memcomp.c
-@@ -0,0 +1,683 @@
+@@ -0,0 +1,692 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * memcomp - in-memory compressed backing store for reclaimed anonymous pages
@@ -325,12 +325,13 @@ index 000000000..38a397bf2
 +
 +bool memcomp_enabled(void)
 +{
-+	return likely(mc_ready) && atomic_read(&mc_enabled) != 0;
++	return likely(smp_load_acquire(&mc_ready)) && atomic_read(&mc_enabled) != 0;
 +}
 +
 +bool memcomp_anon_reclaim_enabled(void)
 +{
-+	return memcomp_enabled();
++	/* Soft limit on physical pool pages, not logical input bytes. */
++	return memcomp_enabled() && zs_get_total_pages(mc_pool) < totalram_pages() / 4;
 +}
 +
 +static struct memcomp_slot *memcomp_get_slot(unsigned long token)
@@ -616,9 +617,10 @@ index 000000000..38a397bf2
 +	swp_entry_t entry;
 +	struct memcomp_replace_ctx ctx;
 +	struct rmap_walk_control rwc;
++	struct anon_vma *anon_vma;
 +	bool is_zero;
 +
-+	if (!memcomp_enabled())
++	if (!memcomp_anon_reclaim_enabled())
 +		return false;
 +
 +	if (PageTransCompound(page) || PageHuge(page) || PageKsm(page) ||
@@ -632,11 +634,12 @@ index 000000000..38a397bf2
 +	 * Replace all PTEs with migration entries so concurrent readers/writers
 +	 * wait on the page lock and cannot mutate the page while we compress it.
 +	 */
-+	try_to_migrate(page, TTU_BATCH_FLUSH);
++	anon_vma = page_get_anon_vma(page);
++	if (!anon_vma)
++		return false;
++	try_to_migrate(page, TTU_SYNC);
 +	if (page_mapped(page))
 +		goto rollback;
-+
-+	try_to_unmap_flush_dirty();
 +
 +	/* Only the reclaim isolation reference may remain. */
 +	if (page_ref_count(page) != 1)
@@ -685,6 +688,9 @@ index 000000000..38a397bf2
 +	if (slot)
 +		memcomp_put_slot(id, slot);
 +
++	if (!ctx.installed)
++		goto rollback;
++	put_anon_vma(anon_vma);
 +	atomic64_inc(&mc_reclaimed_pages);
 +	return true;
 +
@@ -695,6 +701,7 @@ index 000000000..38a397bf2
 +		zs_free(mc_pool, handle);
 +rollback:
 +	remove_migration_ptes(page, page, false);
++	put_anon_vma(anon_vma);
 +	atomic64_inc(&mc_failed_pages);
 +	return false;
 +}
@@ -708,7 +715,7 @@ index 000000000..38a397bf2
 +	pte_t pte;
 +	int err;
 +
-+	if (unlikely(!mc_ready))
++	if (unlikely(!smp_load_acquire(&mc_ready)))
 +		return VM_FAULT_SIGBUS;
 +
 +	if (unlikely(anon_vma_prepare(vma)))
@@ -768,7 +775,7 @@ index 000000000..38a397bf2
 +	if (pte_swp_soft_dirty(vmf->orig_pte))
 +		pte = pte_mksoft_dirty(pte);
 +	if (pte_swp_uffd_wp(vmf->orig_pte))
-+		pte = pte_mkuffd_wp(pte);
++		pte = pte_wrprotect(pte_mkuffd_wp(pte));
 +
 +	flush_icache_page(vma, page);
 +	set_pte_at(vma->vm_mm, vmf->address, vmf->pte, pte);
@@ -860,7 +867,9 @@ index 000000000..38a397bf2
 +	struct kobject *mc_kobj;
 +	int cpu, err;
 +
-+	mc_slot_cache = KMEM_CACHE(memcomp_slot, SLAB_PANIC);
++	mc_slot_cache = KMEM_CACHE(memcomp_slot, 0);
++	if (!mc_slot_cache)
++		return -ENOMEM;
 +	mc_pool = zs_create_pool("memcomp");
 +	if (!mc_pool) {
 +		pr_err("failed to create zsmalloc pool\n");
@@ -893,7 +902,7 @@ index 000000000..38a397bf2
 +			pr_warn("failed to create sysfs attributes\n");
 +	}
 +
-+	mc_ready = true;
++	smp_store_release(&mc_ready, true);
 +	pr_info("initialized (compressor=%s, max_comp_size=%lu)\n",
 +		mc_compressor, (unsigned long)MEMCOMP_MAX_COMP_SIZE);
 +	return 0;
@@ -986,7 +995,7 @@ index 9122676b5..3d2ab2575 100644
  #ifdef CONFIG_SWAP
  				*vec = mincore_page(swap_address_space(entry),
 diff --git a/mm/vmscan.c b/mm/vmscan.c
-index 14693c945..062debf49 100644
+index 14693c945..a159c6425 100644
 --- a/mm/vmscan.c
 +++ b/mm/vmscan.c
 @@ -18,6 +18,7 @@
@@ -1007,11 +1016,12 @@ index 14693c945..062debf49 100644
  	if (memcg == NULL) {
  		/*
  		 * For non-memcg reclaim, is there
-@@ -1633,6 +1637,23 @@ static unsigned int shrink_page_list(struct list_head *page_list,
+@@ -1633,6 +1637,25 @@ static unsigned int shrink_page_list(struct list_head *page_list,
  					goto keep_locked;
  				if (page_maybe_dma_pinned(page))
  					goto keep_locked;
-+				if (memcomp_enabled() && !PageTransCompound(page) &&
++				if (sc->may_swap && memcomp_anon_reclaim_enabled() &&
++				    !PageTransCompound(page) &&
 +				    !PageHuge(page) && !PageKsm(page)) {
 +					if (memcomp_reclaim_anon_page(page)) {
 +						ClearPageDirty(page);
@@ -1023,7 +1033,8 @@ index 14693c945..062debf49 100644
 +						}
 +						unlock_page(page);
 +						trace_android_vh_page_trylock_clear(page);
-+						nr_reclaimed += nr_pages;
++						/* Committed, but another reference prevents freeing. */
++						put_page(page);
 +						continue;
 +					}
 +					goto activate_locked;
@@ -1031,7 +1042,7 @@ index 14693c945..062debf49 100644
  				if (PageTransHuge(page)) {
  					/* cannot split THP, skip it */
  					if (!can_split_huge_page(page, NULL))
-@@ -3195,6 +3216,7 @@ static int get_swappiness(struct lruvec *lruvec, struct scan_control *sc)
+@@ -3195,6 +3218,7 @@ static int get_swappiness(struct lruvec *lruvec, struct scan_control *sc)
  	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
  
  	if (!can_demote(pgdat->node_id, sc) &&

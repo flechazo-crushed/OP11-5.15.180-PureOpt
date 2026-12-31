@@ -28,8 +28,9 @@ on:
       memcomp_compressor:
         description: 'Default memcomp compressor when enable_memcomp=true'
         type: choice
-        default: 'lz4'
+        default: 'lz4kd'
         options:
+          - lz4kd
           - lz4
           - zstd
       rekernel_module:
