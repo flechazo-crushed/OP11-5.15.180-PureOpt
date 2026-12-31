@@ -2754,7 +2754,14 @@ runs:
           echo "::error::Missing patch file: $PATCH_FILE"
           exit 1
         fi
-        git apply "$PATCH_FILE"
+        # common may be a subdirectory of the workflow checkout, not a Git root.
+        patch --batch --forward -p1 -F 0 < "$PATCH_FILE"
+        if [ ! -s mm/memcomp.c ] || [ ! -s include/linux/memcomp.h ] ||
+           ! grep -qx 'config MEMCOMP' mm/Kconfig ||
+           ! grep -Fxq 'obj-$(CONFIG_MEMCOMP) += memcomp.o' mm/Makefile; then
+          echo '::error::MEMCOMP source or build hooks missing after patching kernel common'
+          exit 1
+        fi
 
         case "$MC_ALGO" in
           lz4kd)
@@ -3097,7 +3104,7 @@ runs:
         fi
         make LD="$COMMON_KERNEL_FOLDER/ld-wrapper" HOSTLD="$COMMON_KERNEL_FOLDER/ld-wrapper" O="$OUT" olddefconfig
         if [ "${BUILD_ARG_ENABLE_MEMCOMP}" = true ]; then
-          grep -E 'CONFIG_(64BIT|MMU|SWAP|MIGRATION|CRYPTO|CRYPTO_LZ4|CRYPTO_ZSTD|ZSMALLOC|ZRAM|ZSWAP|MEMCOMP|MEMCOMP_DEFAULT_COMPRESSOR)(=| )' "$OUT/.config" || true
+          grep -E 'CONFIG_(64BIT|MMU|SWAP|MIGRATION|CRYPTO|CRYPTO_LZ4|CRYPTO_LZ4KD|LZ4KD_COMPRESS|LZ4KD_DECOMPRESS|CRYPTO_ZSTD|ZSMALLOC|ZRAM|ZSWAP|MEMCOMP|MEMCOMP_DEFAULT_COMPRESSOR)(=| )' "$OUT/.config" || true
           if ! grep -qx 'CONFIG_MEMCOMP=y' "$OUT/.config" ||
              ! grep -qx "CONFIG_CRYPTO_${mc_algo^^}=y" "$OUT/.config" ||
              ! grep -Fxq "CONFIG_MEMCOMP_DEFAULT_COMPRESSOR=\"$mc_algo\"" "$OUT/.config" ||
