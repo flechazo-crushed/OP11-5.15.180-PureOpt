@@ -157,14 +157,13 @@ diff --git a/mm/Kconfig b/mm/Kconfig
 index 873432806..11dbadaad 100644
 --- a/mm/Kconfig
 +++ b/mm/Kconfig
-@@ -1006,4 +1006,23 @@ config CONT_PTE_HUGEPAGE_64K_ZRAM
+@@ -1006,4 +1006,22 @@ config CONT_PTE_HUGEPAGE_64K_ZRAM
  	help
  	  Cont Pte Hugepage support 64K ZRAM
  
 +config MEMCOMP
 +	bool "In-memory compressed backing store for reclaimed pages (memcomp)"
-+	depends on 64BIT && SWAP && MMU && !ZRAM && !ZSWAP
-+	select ZSMALLOC
++	depends on 64BIT && SWAP && MMU && ZSMALLOC=y && !ZRAM && !ZSWAP
 +	select CRYPTO
 +	help
 +	  Compress reclaimed anonymous pages directly in memory using zsmalloc
