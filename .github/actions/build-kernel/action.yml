@@ -2784,10 +2784,10 @@ runs:
         # Keep the initial GKI config and final olddefconfig in sync.
         scripts/config --file arch/arm64/configs/gki_defconfig \
           -e SWAP -e MIGRATION -e CRYPTO -e "CRYPTO_${MC_ALGO^^}" \
-          -e ZSMALLOC -d ZRAM -d ZSWAP -e MEMCOMP \
+          -e ZSMALLOC -d ZRAM -d ZSWAP -e MEMCOMP -e MEMCOMP_DEBUG_STATS \
           --set-str MEMCOMP_DEFAULT_COMPRESSOR "$MC_ALGO"
         echo "MC_BUILD_ALGO=$MC_ALGO" >> "$GITHUB_ENV"
-        echo "EXTRA_REQUIRED_SYMS=${EXTRA_REQUIRED_SYMS:-} CONFIG_ZSMALLOC CONFIG_MEMCOMP" >> "$GITHUB_ENV"
+        echo "EXTRA_REQUIRED_SYMS=${EXTRA_REQUIRED_SYMS:-} CONFIG_ZSMALLOC CONFIG_MEMCOMP CONFIG_MEMCOMP_DEBUG_STATS" >> "$GITHUB_ENV"
         echo "✅ memcomp 5.15 MVP setup completed (compressor=$MC_ALGO)"
         echo "::endgroup::"
 
@@ -3099,12 +3099,12 @@ runs:
         if [ "${BUILD_ARG_ENABLE_MEMCOMP}" = true ]; then
           mc_algo="${MC_BUILD_ALGO:?MEMCOMP setup step did not run}"
           scripts/config --file "$OUT/.config" -e SWAP -e MIGRATION -e CRYPTO \
-            -e "CRYPTO_${mc_algo^^}" -e ZSMALLOC -d ZRAM -d ZSWAP -e MEMCOMP \
+            -e "CRYPTO_${mc_algo^^}" -e ZSMALLOC -d ZRAM -d ZSWAP -e MEMCOMP -e MEMCOMP_DEBUG_STATS \
             --set-str MEMCOMP_DEFAULT_COMPRESSOR "$mc_algo"
         fi
         make LD="$COMMON_KERNEL_FOLDER/ld-wrapper" HOSTLD="$COMMON_KERNEL_FOLDER/ld-wrapper" O="$OUT" olddefconfig
         if [ "${BUILD_ARG_ENABLE_MEMCOMP}" = true ]; then
-          grep -E 'CONFIG_(64BIT|MMU|SWAP|MIGRATION|CRYPTO|CRYPTO_LZ4|CRYPTO_LZ4KD|LZ4KD_COMPRESS|LZ4KD_DECOMPRESS|CRYPTO_ZSTD|ZSMALLOC|ZRAM|ZSWAP|MEMCOMP|MEMCOMP_DEFAULT_COMPRESSOR)(=| )' "$OUT/.config" || true
+          grep -E 'CONFIG_(64BIT|MMU|SWAP|MIGRATION|CRYPTO|CRYPTO_LZ4|CRYPTO_LZ4KD|LZ4KD_COMPRESS|LZ4KD_DECOMPRESS|CRYPTO_ZSTD|ZSMALLOC|ZRAM|ZSWAP|MEMCOMP|MEMCOMP_DEBUG_STATS|MEMCOMP_DEFAULT_COMPRESSOR)(=| )' "$OUT/.config" || true
           if ! grep -qx 'CONFIG_MEMCOMP=y' "$OUT/.config" ||
              ! grep -qx "CONFIG_CRYPTO_${mc_algo^^}=y" "$OUT/.config" ||
              ! grep -Fxq "CONFIG_MEMCOMP_DEFAULT_COMPRESSOR=\"$mc_algo\"" "$OUT/.config" ||

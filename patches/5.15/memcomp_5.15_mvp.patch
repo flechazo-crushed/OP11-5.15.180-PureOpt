@@ -154,10 +154,10 @@ index d356ab404..bee5da85c 100644
  {
  	return swp_type(entry) >= MAX_SWAPFILES;
 diff --git a/mm/Kconfig b/mm/Kconfig
-index 873432806..0cda78988 100644
+index 873432806..b91e9b9bb 100644
 --- a/mm/Kconfig
 +++ b/mm/Kconfig
-@@ -1006,4 +1006,22 @@ config CONT_PTE_HUGEPAGE_64K_ZRAM
+@@ -1006,4 +1006,29 @@ config CONT_PTE_HUGEPAGE_64K_ZRAM
  	help
  	  Cont Pte Hugepage support 64K ZRAM
  
@@ -169,6 +169,13 @@ index 873432806..0cda78988 100644
 +	  Compress reclaimed anonymous pages directly in memory using zsmalloc
 +	  without a swap block device, replacing page table entries with
 +	  SWP_MEMCOMP tokens. Cannot be enabled together with ZRAM or ZSWAP.
++
++config MEMCOMP_DEBUG_STATS
++	bool "MEMCOMP reclaim and codec instrumentation"
++	depends on MEMCOMP
++	help
++	  Export failure reasons, codec times and pool usage in
++	  /sys/kernel/mm/memcomp/events. Adds clock reads per codec call.
 +
 +config MEMCOMP_DEFAULT_COMPRESSOR
 +	string "Default memcomp compressor"
@@ -230,10 +237,10 @@ index d52f25b29..10cf77b97 100644
  			nr_swap--;
 diff --git a/mm/memcomp.c b/mm/memcomp.c
 new file mode 100644
-index 000000000..2f22339f5
+index 000000000..e39574bbb
 --- /dev/null
 +++ b/mm/memcomp.c
-@@ -0,0 +1,699 @@
+@@ -0,0 +1,821 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * memcomp - in-memory compressed backing store for reclaimed anonymous pages
@@ -250,6 +257,7 @@ index 000000000..2f22339f5
 +#define pr_fmt(fmt) "memcomp: " fmt
 +
 +#include <linux/atomic.h>
++#include <linux/ktime.h>
 +#include <linux/crypto.h>
 +#include <linux/highmem.h>
 +#include <linux/init.h>
@@ -281,10 +289,11 @@ index 000000000..2f22339f5
 +/*
 + * Token 0 is invalid.
 + * Token 1 represents any zero-filled page (no slot / no zsmalloc allocation).
-+ * Tokens >= 2 index struct memcomp_slot entries in mc_slots.
++ * Tokens 2..256 encode repeated nonzero bytes (token - 1).
++ * Tokens >= 257 index struct memcomp_slot entries in mc_slots.
 + */
 +#define MEMCOMP_ZERO_TOKEN	1UL
-+#define MEMCOMP_TOKEN_MIN	2UL
++#define MEMCOMP_TOKEN_MIN	257UL
 +#define MEMCOMP_TOKEN_MAX	((1UL << 30) - 1)
 +
 +/* Reject pages that do not compress enough to justify pool overhead. */
@@ -322,6 +331,53 @@ index 000000000..2f22339f5
 +static atomic64_t mc_reclaimed_pages = ATOMIC64_INIT(0);
 +static atomic64_t mc_fault_pages = ATOMIC64_INIT(0);
 +static atomic64_t mc_failed_pages = ATOMIC64_INIT(0);
++
++static atomic64_t mc_nonzero_fill = ATOMIC64_INIT(0);
++
++static inline bool mc_fill_token(unsigned long token)
++{
++	return token >= MEMCOMP_ZERO_TOKEN && token < MEMCOMP_TOKEN_MIN;
++}
++
++static inline atomic64_t *mc_fill_counter(unsigned long token)
++{
++	return token == MEMCOMP_ZERO_TOKEN ? &mc_zero_pages : &mc_nonzero_fill;
++}
++
++enum mc_event {
++	MC_MIGRATE, MC_REF, MC_CODEC, MC_RATIO, MC_ZS, MC_SLOT, MC_XA, MC_PTE,
++	MC_DECODE_FAIL, MC_ENC_CALLS, MC_DEC_CALLS, MC_ENC_NS, MC_DEC_NS, MC_NR
++};
++
++#ifdef CONFIG_MEMCOMP_DEBUG_STATS
++static atomic64_t mc_events[MC_NR];
++static atomic64_t mc_peak = ATOMIC64_INIT(0);
++
++static void mc_note_pool(void)
++{
++	s64 pages = zs_get_total_pages(mc_pool);
++	s64 prev = atomic64_read(&mc_peak);
++
++	while (pages > prev && !atomic64_try_cmpxchg(&mc_peak, &prev, pages))
++		;
++}
++
++static inline void mc_count(enum mc_event ev)
++{
++	atomic64_inc(&mc_events[ev]);
++}
++
++static inline u64 mc_start(void) { return ktime_get_ns(); }
++static inline void mc_elapsed(enum mc_event ev, u64 start)
++{
++	atomic64_add(ktime_get_ns() - start, &mc_events[ev]);
++}
++#else
++static inline void mc_note_pool(void) {}
++static inline void mc_count(enum mc_event ev) {}
++static inline u64 mc_start(void) { return 0; }
++static inline void mc_elapsed(enum mc_event ev, u64 start) {}
++#endif
 +
 +bool memcomp_enabled(void)
 +{
@@ -386,8 +442,8 @@ index 000000000..2f22339f5
 +	unsigned long token = swp_offset(entry);
 +	struct memcomp_slot *slot;
 +
-+	if (token == MEMCOMP_ZERO_TOKEN) {
-+		atomic64_inc(&mc_zero_pages);
++	if (mc_fill_token(token)) {
++		atomic64_inc(mc_fill_counter(token));
 +		return 0;
 +	}
 +
@@ -405,8 +461,8 @@ index 000000000..2f22339f5
 +	unsigned long flags;
 +	bool last = false;
 +
-+	if (token == MEMCOMP_ZERO_TOKEN) {
-+		atomic64_dec(&mc_zero_pages);
++	if (mc_fill_token(token)) {
++		atomic64_dec(mc_fill_counter(token));
 +		return;
 +	}
 +
@@ -445,7 +501,7 @@ index 000000000..2f22339f5
 +	unsigned long flags;
 +	int count = 0;
 +
-+	if (token == MEMCOMP_ZERO_TOKEN)
++	if (mc_fill_token(token))
 +		return 1;
 +
 +	xa_lock_irqsave(&mc_slots, flags);
@@ -493,7 +549,7 @@ index 000000000..2f22339f5
 +		if (ctx->slot)
 +			refcount_inc(&ctx->slot->refcount);
 +		else
-+			atomic64_inc(&mc_zero_pages);
++			atomic64_inc(mc_fill_counter(swp_offset(ctx->entry)));
 +
 +		dec_mm_counter(mm, MM_ANONPAGES);
 +		inc_mm_counter(mm, MM_SWAPENTS);
@@ -510,6 +566,7 @@ index 000000000..2f22339f5
 +	struct memcomp_pcpu *pcpu;
 +	void *src, *dst;
 +	unsigned int dlen = MEMCOMP_BUF_SIZE;
++	u64 start;
 +	unsigned long handle;
 +	int ret;
 +
@@ -522,12 +579,15 @@ index 000000000..2f22339f5
 +	}
 +
 +	src = kmap_local_page(page);
++	start = mc_start();
 +	ret = crypto_comp_compress(pcpu->tfm, src, PAGE_SIZE, pcpu->buf, &dlen);
++	mc_elapsed(MC_ENC_NS, start);
++	mc_count(MC_ENC_CALLS);
 +	kunmap_local(src);
 +
 +	if (ret || dlen == 0 || dlen > MEMCOMP_MAX_COMP_SIZE) {
 +		mutex_unlock(&pcpu->lock);
-+		return -E2BIG;
++		return ret || !dlen ? -EIO : -E2BIG;
 +	}
 +
 +	handle = zs_malloc(mc_pool, dlen, GFP_NOWAIT | __GFP_NOWARN);
@@ -536,6 +596,7 @@ index 000000000..2f22339f5
 +		return -ENOMEM;
 +	}
 +
++	mc_note_pool();
 +	dst = zs_map_object(mc_pool, handle, ZS_MM_WO);
 +	memcpy(dst, pcpu->buf, dlen);
 +	zs_unmap_object(mc_pool, handle);
@@ -554,6 +615,7 @@ index 000000000..2f22339f5
 +	u16 comp_len;
 +	void *src, *dst;
 +	unsigned int dlen = PAGE_SIZE;
++	u64 start;
 +	int ret;
 +
 +	pcpu = per_cpu_ptr(&mc_pcpu, raw_smp_processor_id());
@@ -578,7 +640,10 @@ index 000000000..2f22339f5
 +	spin_unlock(&slot->lock);
 +
 +	dst = kmap_local_page(page);
++	start = mc_start();
 +	ret = crypto_comp_decompress(pcpu->tfm, pcpu->buf, comp_len, dst, &dlen);
++	mc_elapsed(MC_DEC_NS, start);
++	mc_count(MC_DEC_CALLS);
 +	kunmap_local(dst);
 +
 +	mutex_unlock(&pcpu->lock);
@@ -589,15 +654,14 @@ index 000000000..2f22339f5
 +	return 0;
 +}
 +
-+static bool memcomp_page_is_zero(struct page *page)
++static unsigned long mc_page_fill_token(struct page *page)
 +{
-+	void *src;
-+	bool is_zero;
++	u8 *src = kmap_local_page(page);
++	u8 byte = src[0];
++	bool same = !memchr_inv(src, byte, PAGE_SIZE);
 +
-+	src = kmap_local_page(page);
-+	is_zero = (memchr_inv(src, 0, PAGE_SIZE) == NULL);
 +	kunmap_local(src);
-+	return is_zero;
++	return same ? MEMCOMP_ZERO_TOKEN + byte : 0;
 +}
 +
 +/*
@@ -618,7 +682,9 @@ index 000000000..2f22339f5
 +	struct memcomp_replace_ctx ctx;
 +	struct rmap_walk_control rwc;
 +	struct anon_vma *anon_vma;
-+	bool is_zero;
++	unsigned long fill;
++	enum mc_event reason = MC_MIGRATE;
++	int err;
 +
 +	if (!memcomp_anon_reclaim_enabled())
 +		return false;
@@ -642,15 +708,22 @@ index 000000000..2f22339f5
 +		goto rollback;
 +
 +	/* Only the reclaim isolation reference may remain. */
++	reason = MC_REF;
 +	if (page_ref_count(page) != 1)
 +		goto rollback;
 +
-+	is_zero = memcomp_page_is_zero(page);
-+	if (is_zero) {
-+		entry = make_memcomp_entry(MEMCOMP_ZERO_TOKEN);
++	fill = mc_page_fill_token(page);
++	if (fill) {
++		entry = make_memcomp_entry(fill);
 +	} else {
-+		if (memcomp_compress_page(page, &handle, &comp_len))
++		err = memcomp_compress_page(page, &handle, &comp_len);
++		if (err) {
++			reason = err == -ENOMEM ? MC_ZS :
++				 err == -E2BIG ? MC_RATIO : MC_CODEC;
 +			goto rollback;
++		}
++
++		reason = MC_SLOT;
 +
 +		slot = kmem_cache_alloc(mc_slot_cache, GFP_NOWAIT | __GFP_NOWARN);
 +		if (!slot)
@@ -663,6 +736,7 @@ index 000000000..2f22339f5
 +		/* Temporary reference held until PTE replacement completes. */
 +		refcount_set(&slot->refcount, 1);
 +
++		reason = MC_XA;
 +		if (xa_alloc_irq(&mc_slots, &id, slot,
 +				 XA_LIMIT(MEMCOMP_TOKEN_MIN, MEMCOMP_TOKEN_MAX),
 +				 GFP_NOWAIT | __GFP_NOWARN))
@@ -688,6 +762,7 @@ index 000000000..2f22339f5
 +	if (slot)
 +		memcomp_put_slot(id, slot);
 +
++	reason = MC_PTE;
 +	if (!ctx.installed)
 +		goto rollback;
 +	put_anon_vma(anon_vma);
@@ -700,6 +775,7 @@ index 000000000..2f22339f5
 +	if (handle)
 +		zs_free(mc_pool, handle);
 +rollback:
++	mc_count(reason);
 +	remove_migration_ptes(page, page, false);
 +	put_anon_vma(anon_vma);
 +	atomic64_inc(&mc_failed_pages);
@@ -721,13 +797,20 @@ index 000000000..2f22339f5
 +	if (unlikely(anon_vma_prepare(vma)))
 +		return VM_FAULT_OOM;
 +
-+	if (token == MEMCOMP_ZERO_TOKEN) {
++	if (mc_fill_token(token)) {
 +		page = alloc_zeroed_user_highpage_movable(vma, vmf->address);
 +		if (!page)
 +			return VM_FAULT_OOM;
 +		if (mem_cgroup_charge(page, vma->vm_mm, GFP_KERNEL)) {
 +			put_page(page);
 +			return VM_FAULT_OOM;
++		}
++		if (token != MEMCOMP_ZERO_TOKEN) {
++			void *dst = kmap_local_page(page);
++
++			memset(dst, token - MEMCOMP_ZERO_TOKEN, PAGE_SIZE);
++			kunmap_local(dst);
++			flush_dcache_page(page);
 +		}
 +	} else {
 +		slot = memcomp_get_slot(token);
@@ -750,6 +833,7 @@ index 000000000..2f22339f5
 +
 +		err = memcomp_decompress_slot(slot, page);
 +		if (unlikely(err)) {
++			mc_count(MC_DECODE_FAIL);
 +			put_page(page);
 +			memcomp_put_slot(token, slot);
 +			return VM_FAULT_SIGBUS;
@@ -831,7 +915,8 @@ index 000000000..2f22339f5
 +{
 +	u64 stored = atomic64_read(&mc_stored_pages);
 +	u64 zero = atomic64_read(&mc_zero_pages);
-+	u64 logical = (stored + zero) * PAGE_SIZE;
++	u64 fill = zero + atomic64_read(&mc_nonzero_fill);
++	u64 logical = (stored + fill) * PAGE_SIZE;
 +	u64 compressed = atomic64_read(&mc_compressed_bytes);
 +	u64 pool_bytes = mc_pool ? (u64)zs_get_total_pages(mc_pool) * PAGE_SIZE : 0;
 +
@@ -845,10 +930,11 @@ index 000000000..2f22339f5
 +			  "pool_bytes %llu\n"
 +			  "stored_pages %llu\n"
 +			  "zero_pages %llu\n"
++			  "samefill_pages %llu\n"
 +			  "reclaimed_pages %lld\n"
 +			  "fault_pages %lld\n"
 +			  "failed_pages %lld\n",
-+			  logical, compressed, pool_bytes, stored, zero,
++			  logical, compressed, pool_bytes, stored, zero, fill,
 +			  atomic64_read(&mc_reclaimed_pages),
 +			  atomic64_read(&mc_fault_pages),
 +			  atomic64_read(&mc_failed_pages));
@@ -857,7 +943,50 @@ index 000000000..2f22339f5
 +static struct kobj_attribute stat_detail_attr =
 +	__ATTR(stat_detail, 0444, stat_show, NULL);
 +
++#ifdef CONFIG_MEMCOMP_DEBUG_STATS
++static ssize_t events_show(struct kobject *kobj, struct kobj_attribute *attr,
++			   char *buf)
++{
++	static const char * const names[MC_NR] = {
++		[MC_MIGRATE] = "migration_failed",
++		[MC_REF] = "refcount_failed",
++		[MC_CODEC] = "compress_fail",
++		[MC_RATIO] = "poor_ratio_pages",
++		[MC_ZS] = "zs_fail",
++		[MC_SLOT] = "slot_alloc_failed",
++		[MC_XA] = "xa_alloc_failed",
++		[MC_PTE] = "no_pte",
++		[MC_DECODE_FAIL] = "decode_failures",
++		[MC_ENC_CALLS] = "compress_calls",
++		[MC_DEC_CALLS] = "decompress_calls",
++		[MC_ENC_NS] = "compress_time_ns",
++		[MC_DEC_NS] = "decompress_time_ns"
++	};
++	u64 zero = atomic64_read(&mc_zero_pages);
++	u64 stored = atomic64_read(&mc_stored_pages);
++	int i, len = 0;
++
++	for (i = 0; i < MC_NR; i++)
++		len += sysfs_emit_at(buf, len, "%s %lld\n", names[i],
++				     atomic64_read(&mc_events[i]));
++	/* Live object payload only; not slab capacity or total physical cost. */
++	return len + sysfs_emit_at(buf, len,
++		"samefill_pages %llu\nzero_pages %llu\nfailed_pages %lld\n"
++		"reclaimed_pages %lld\nfault_pages %lld\npool_peak_bytes %llu\n"
++		"slot_bytes %llu\ncodec_buffer_bytes %llu\n",
++		zero + (u64)atomic64_read(&mc_nonzero_fill), zero,
++		atomic64_read(&mc_failed_pages), atomic64_read(&mc_reclaimed_pages),
++		atomic64_read(&mc_fault_pages), (u64)atomic64_read(&mc_peak) * PAGE_SIZE,
++		stored * sizeof(struct memcomp_slot),
++		(u64)num_possible_cpus() * MEMCOMP_BUF_SIZE);
++}
++static struct kobj_attribute events_attr = __ATTR_RO(events);
++#endif
++
 +static struct attribute *mc_attrs[] = {
++#ifdef CONFIG_MEMCOMP_DEBUG_STATS
++	&events_attr.attr,
++#endif
 +	&enabled_attr.attr,
 +	&compressor_attr.attr,
 +	&stat_attr.attr,
