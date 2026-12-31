@@ -237,10 +237,10 @@ index d52f25b29..10cf77b97 100644
  			nr_swap--;
 diff --git a/mm/memcomp.c b/mm/memcomp.c
 new file mode 100644
-index 000000000..59df2a99e
+index 000000000..a0978aa76
 --- /dev/null
 +++ b/mm/memcomp.c
-@@ -0,0 +1,1128 @@
+@@ -0,0 +1,1301 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * memcomp - in-memory compressed backing store for reclaimed anonymous pages
@@ -331,6 +331,8 @@ index 000000000..59df2a99e
 +static struct kmem_cache *mc_slot_cache __read_mostly;
 +static DEFINE_XARRAY_ALLOC(mc_slots);
 +static DEFINE_PER_CPU(struct memcomp_pcpu, mc_pcpu);
++/* Faults must not queue behind compression or zs_malloc on the same CPU. */
++static DEFINE_PER_CPU(struct memcomp_pcpu, mc_decoder);
 +
 +static atomic64_t mc_stored_pages = ATOMIC64_INIT(0);
 +static atomic64_t mc_zero_pages = ATOMIC64_INIT(0);
@@ -356,8 +358,40 @@ index 000000000..59df2a99e
 +	MC_DECODE_FAIL, MC_ENC_CALLS, MC_DEC_CALLS, MC_ENC_NS, MC_DEC_NS, MC_NR
 +};
 +
++enum mc_path { MC_DECODE, MC_LOCK_WAIT, MC_FAULT, MC_PATHS };
++
 +#ifdef CONFIG_MEMCOMP_DEBUG_STATS
-+static atomic64_t mc_events[MC_NR];
++/* No shared cache line on hot paths. Include offline CPUs when reading. */
++static const unsigned int mc_limits_us[] = { 2, 5, 10, 20, 50, 100, 500, 1000 };
++#define MC_BINS (ARRAY_SIZE(mc_limits_us) + 1)
++struct mc_local_stats {
++	u64 events[MC_NR];
++	u64 hist[MC_PATHS][MC_BINS];
++};
++static DEFINE_PER_CPU(struct mc_local_stats, mc_stats);
++static bool mc_profile;
++
++static inline void mc_hist_add(enum mc_path path, u64 ns)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(mc_limits_us); i++)
++		if (ns < mc_limits_us[i] * 1000U)
++			break;
++	this_cpu_inc(mc_stats.hist[path][i]);
++}
++
++static inline u64 mc_profile_start(void)
++{
++	return unlikely(READ_ONCE(mc_profile)) ? ktime_get_ns() : 0;
++}
++
++static inline void mc_profile_end(enum mc_path path, u64 start)
++{
++	if (unlikely(start != 0))
++		mc_hist_add(path, ktime_get_ns() - start);
++}
++
 +static atomic64_t mc_peak = ATOMIC64_INIT(0);
 +
 +static void mc_note_pool(void)
@@ -371,15 +405,21 @@ index 000000000..59df2a99e
 +
 +static inline void mc_count(enum mc_event ev)
 +{
-+	atomic64_inc(&mc_events[ev]);
++	this_cpu_inc(mc_stats.events[ev]);
 +}
 +
 +static inline u64 mc_start(void) { return ktime_get_ns(); }
 +static inline void mc_elapsed(enum mc_event ev, u64 start)
 +{
-+	atomic64_add(ktime_get_ns() - start, &mc_events[ev]);
++	u64 ns = ktime_get_ns() - start;
++
++	this_cpu_add(mc_stats.events[ev], ns);
++	if (ev == MC_DEC_NS && unlikely(READ_ONCE(mc_profile)))
++		mc_hist_add(MC_DECODE, ns);
 +}
 +#else
++static inline u64 mc_profile_start(void) { return 0; }
++static inline void mc_profile_end(enum mc_path path, u64 start) {}
 +static inline void mc_note_pool(void) {}
 +static inline void mc_count(enum mc_event ev) {}
 +static inline u64 mc_start(void) { return 0; }
@@ -625,8 +665,10 @@ index 000000000..59df2a99e
 +	u64 start;
 +	int ret;
 +
-+	pcpu = per_cpu_ptr(&mc_pcpu, raw_smp_processor_id());
++	pcpu = per_cpu_ptr(&mc_decoder, raw_smp_processor_id());
++	start = mc_profile_start();
 +	mutex_lock(&pcpu->lock);
++	mc_profile_end(MC_LOCK_WAIT, start);
 +
 +	if (unlikely(!pcpu->tfm || !pcpu->buf)) {
 +		mutex_unlock(&pcpu->lock);
@@ -636,7 +678,7 @@ index 000000000..59df2a99e
 +	spin_lock(&slot->lock);
 +	handle = slot->zs_handle;
 +	comp_len = slot->comp_len;
-+	if (unlikely(!handle || comp_len == 0 || comp_len > MEMCOMP_BUF_SIZE)) {
++	if (unlikely(!handle || comp_len == 0 || comp_len > MEMCOMP_MAX_COMP_SIZE)) {
 +		spin_unlock(&slot->lock);
 +		mutex_unlock(&pcpu->lock);
 +		return -ENOENT;
@@ -797,6 +839,7 @@ index 000000000..59df2a99e
 +	struct page *page;
 +	pte_t pte;
 +	int err;
++	u64 started = mc_profile_start();
 +
 +	if (unlikely(!smp_load_acquire(&mc_ready)))
 +		return VM_FAULT_SIGBUS;
@@ -885,6 +928,7 @@ index 000000000..59df2a99e
 +	count_vm_event(PGMAJFAULT);
 +	count_memcg_event_mm(vma->vm_mm, PGMAJFAULT);
 +	atomic64_inc(&mc_fault_pages);
++	mc_profile_end(MC_FAULT, started);
 +	return VM_FAULT_MAJOR;
 +}
 +
@@ -951,6 +995,47 @@ index 000000000..59df2a99e
 +	__ATTR(stat_detail, 0444, stat_show, NULL);
 +
 +#ifdef CONFIG_MEMCOMP_DEBUG_STATS
++static ssize_t latency_enabled_show(struct kobject *k, struct kobj_attribute *a,
++				    char *buf)
++{
++	return sysfs_emit(buf, "%u\n", READ_ONCE(mc_profile));
++}
++
++static ssize_t latency_enabled_store(struct kobject *k, struct kobj_attribute *a,
++				     const char *buf, size_t count)
++{
++	bool val;
++
++	if (kstrtobool(buf, &val))
++		return -EINVAL;
++	WRITE_ONCE(mc_profile, val);
++	return count;
++}
++static struct kobj_attribute latency_enabled_attr = __ATTR_RW(latency_enabled);
++
++/* Cumulative, disjoint bins. Faults include successful fill-page restores. */
++static ssize_t latency_show(struct kobject *k, struct kobj_attribute *a, char *buf)
++{
++	static const char * const names[] = { "decode", "decode_lock", "fault" };
++	unsigned int path, bin;
++	int cpu, len = 0;
++
++	for (path = 0; path < MC_PATHS; path++) {
++		for (bin = 0; bin < MC_BINS; bin++) {
++			u64 sum = 0;
++			bool last = bin == MC_BINS - 1;
++
++			for_each_possible_cpu(cpu)
++				sum += READ_ONCE(per_cpu(mc_stats, cpu).hist[path][bin]);
++			len += sysfs_emit_at(buf, len, "%s_%s_%uus %llu\n",
++					     names[path], last ? "ge" : "lt",
++					     mc_limits_us[last ? bin - 1 : bin], sum);
++		}
++	}
++	return len;
++}
++static struct kobj_attribute latency_attr = __ATTR_RO(latency);
++
 +static ssize_t events_show(struct kobject *kobj, struct kobj_attribute *attr,
 +			   char *buf)
 +{
@@ -971,11 +1056,15 @@ index 000000000..59df2a99e
 +	};
 +	u64 zero = atomic64_read(&mc_zero_pages);
 +	u64 stored = atomic64_read(&mc_stored_pages);
-+	int i, len = 0;
++	int i, cpu, len = 0;
 +
-+	for (i = 0; i < MC_NR; i++)
-+		len += sysfs_emit_at(buf, len, "%s %lld\n", names[i],
-+				     atomic64_read(&mc_events[i]));
++	for (i = 0; i < MC_NR; i++) {
++		u64 sum = 0;
++
++		for_each_possible_cpu(cpu)
++			sum += READ_ONCE(per_cpu(mc_stats, cpu).events[i]);
++		len += sysfs_emit_at(buf, len, "%s %llu\n", names[i], sum);
++	}
 +	/* Live object payload only; not slab capacity or total physical cost. */
 +	return len + sysfs_emit_at(buf, len,
 +		"samefill_pages %llu\nzero_pages %llu\nfailed_pages %lld\n"
@@ -985,7 +1074,7 @@ index 000000000..59df2a99e
 +		atomic64_read(&mc_failed_pages), atomic64_read(&mc_reclaimed_pages),
 +		atomic64_read(&mc_fault_pages), (u64)atomic64_read(&mc_peak) * PAGE_SIZE,
 +		stored * sizeof(struct memcomp_slot),
-+		(u64)num_possible_cpus() * MEMCOMP_BUF_SIZE);
++		(u64)num_possible_cpus() * (MEMCOMP_BUF_SIZE + PAGE_SIZE));
 +}
 +static struct kobj_attribute events_attr = __ATTR_RO(events);
 +#endif
@@ -1003,6 +1092,31 @@ index 000000000..59df2a99e
 +static u64 mc_deadline;
 +static bool mc_async, mc_worker_ready;
 +static atomic64_t mc_scanned, mc_selected, mc_freed, mc_batches;
++static atomic64_t mc_slices, mc_empty, mc_backoffs, mc_slice_ns;
++static atomic64_t mc_skip_pool, mc_skip_low, mc_skip_high, mc_no_app, mc_cooldowns;
++
++/* Only the proactive worker backs off. Demand reclaim never waits here. */
++static unsigned int mc_slice_delay(unsigned int mode, unsigned int freed,
++				   unsigned int *misses, unsigned int *level)
++{
++	unsigned int delay;
++
++	if (freed) {
++		*misses = 0;
++		*level = 0;
++	} else {
++		atomic64_inc(&mc_empty);
++		if (++(*misses) >= 8) {
++			*misses = 0;
++			delay = 2000U << *level;
++			if (*level < 2)
++				(*level)++;
++			atomic64_inc(&mc_backoffs);
++			return delay;
++		}
++	}
++	return mode == MC_IDLE ? 64 : 250;
++}
 +
 +static unsigned int mc_policy(void)
 +{
@@ -1055,10 +1169,12 @@ index 000000000..59df2a99e
 +	if (kstrtouint(buf, 10, &mode) || mode > MC_IDLE)
 +		return -EINVAL;
 +	mutex_lock(&mc_policy_lock);
-+	WRITE_ONCE(mc_mode, mode);
 +	mc_deadline = ktime_get_boottime_ns() + MC_LEASE_NS;
++	if (mc_mode != mode) {
++		WRITE_ONCE(mc_mode, mode);
++		wake_up(&mc_wait);
++	}
 +	mutex_unlock(&mc_policy_lock);
-+	wake_up(&mc_wait);
 +	return count;
 +}
 +static struct kobj_attribute proactive_mode_attr = __ATTR_RW(proactive_mode);
@@ -1066,9 +1182,16 @@ index 000000000..59df2a99e
 +static ssize_t proactive_stat_show(struct kobject *k, struct kobj_attribute *a, char *buf)
 +{
 +	return sysfs_emit(buf, "scanned_ptes %lld\nisolated_pages %lld\n"
-+			  "reclaimed_pages %lld\nbatches %lld\n",
++			  "reclaimed_pages %lld\nbatches %lld\n"
++			  "slices %lld\nempty_slices %lld\nbackoffs %lld\nslice_time_ns %lld\n"
++			  "skip_pool %lld\nskip_emergency %lld\nskip_watermark %lld\nno_app %lld\napp_cooldowns %lld\n",
 +			  atomic64_read(&mc_scanned), atomic64_read(&mc_selected),
-+			  atomic64_read(&mc_freed), atomic64_read(&mc_batches));
++			  atomic64_read(&mc_freed), atomic64_read(&mc_batches),
++			  atomic64_read(&mc_slices), atomic64_read(&mc_empty),
++			  atomic64_read(&mc_backoffs), atomic64_read(&mc_slice_ns),
++			  atomic64_read(&mc_skip_pool), atomic64_read(&mc_skip_low),
++			  atomic64_read(&mc_skip_high), atomic64_read(&mc_no_app),
++			  atomic64_read(&mc_cooldowns));
 +}
 +static struct kobj_attribute proactive_stat_attr = __ATTR_RO(proactive_stat);
 +
@@ -1130,16 +1253,47 @@ index 000000000..59df2a99e
 +		READ_ONCE(p->signal->oom_score_adj) >= 900;
 +}
 +
++/* Single writer: kcompressd. No persistent task or mm references. */
++struct mc_hint {
++	pid_t pid;
++	unsigned int empty;
++	u64 birth, retry_ns;
++	unsigned long pos;
++};
++static struct mc_hint mc_hints[256];
++
++static bool mc_same_task(const struct mc_hint *h, pid_t pid, u64 birth)
++{
++	return h->pid == pid && h->birth == birth;
++}
++
++static void mc_update_hint(struct mc_hint *h, unsigned int freed, u64 now)
++{
++	if (freed) {
++		h->empty = 0;
++		h->retry_ns = 0;
++	} else if (++h->empty >= 8) {
++		h->empty = 0;
++		h->retry_ns = now + 10ULL * NSEC_PER_SEC;
++		atomic64_inc(&mc_cooldowns);
++	}
++}
++
 +static struct task_struct *mc_next_app(pid_t after)
 +{
 +	struct task_struct *p, *best = NULL;
 +	pid_t id = INT_MAX;
++	u64 now = ktime_get_boottime_ns();
 +
 +	rcu_read_lock();
 +	for_each_process(p) {
 +		pid_t pid = task_pid_nr(p);
 +
 +		if (pid > after && pid < id && mc_cached(p)) {
++			struct mc_hint *h = &mc_hints[hash_32(pid, 8)];
++
++			if (mc_same_task(h, pid, p->start_boottime) && now < h->retry_ns)
++				continue;
 +			best = p;
 +			id = pid;
 +		}
@@ -1211,12 +1365,8 @@ index 000000000..59df2a99e
 +static int mc_worker(void *unused)
 +{
 +	/* Worker-private hints only; no task, mm or page references across sleeps. */
-+	static struct {
-+		pid_t pid;
-+		unsigned long pos;
-+	} hints[256];
-+	unsigned int index;
-+	unsigned int prev = 0, slices = 0, misses = 0;
++	struct mc_hint *hint;
++	unsigned int prev = 0, slices = 0, misses = 0, level = 0;
 +	pid_t after = 0, pid;
 +	bool active = false;
 +
@@ -1224,7 +1374,8 @@ index 000000000..59df2a99e
 +	set_freezable();
 +	while (!kthread_should_stop()) {
 +		struct task_struct *p;
-+		unsigned int mode, low, delay = 2000;
++		unsigned int mode, low, freed, delay = 2000;
++		u64 started;
 +		long available;
 +		unsigned long total;
 +
@@ -1233,50 +1384,63 @@ index 000000000..59df2a99e
 +		if (kthread_should_stop())
 +			break;
 +		mode = mc_policy();
-+		if (mode != prev)
++		if (!active || mode != prev) {
 +			active = false;
++			misses = level = 0;
++		}
 +		prev = mode;
-+		if (!mode || !READ_ONCE(vm_swappiness) || !memcomp_anon_reclaim_enabled())
++		if (!mode || !READ_ONCE(vm_swappiness)) {
++			active = false;
 +			goto sleep;
++		}
 +		total = totalram_pages();
 +		available = si_mem_available();
 +		low = mode == MC_IDLE ? 55 : 40;
 +		/* Yield to ordinary reclaim in emergencies. Hysteresis: 5 points. */
-+		if (available < (long)(total / 10) ||
-+		    available >= (long)(total * (low + (active ? 5 : 0)) / 100) ||
-+		    zs_get_total_pages(mc_pool) >= total / 8) {
++		if (available < (long)(total / 10)) {
++			atomic64_inc(&mc_skip_low);
++			active = false;
++			goto sleep;
++		}
++		if (available >= (long)(total * (low + (active ? 5 : 0)) / 100)) {
++			atomic64_inc(&mc_skip_high);
++			active = false;
++			goto sleep;
++		}
++		/* mc_policy checked readiness; 1/8 is stricter than demand's 1/4. */
++		if (zs_get_total_pages(mc_pool) >= total / 8) {
++			atomic64_inc(&mc_skip_pool);
 +			active = false;
 +			goto sleep;
 +		}
 +		active = true;
 +		p = mc_next_app(after);
 +		if (!p) {
++			if (!after)
++				atomic64_inc(&mc_no_app);
 +			after = 0;
 +			slices = 0;
 +			goto sleep;
 +		}
 +		pid = task_pid_nr(p);
-+		index = hash_32(pid, 8);
-+		if (hints[index].pid != pid) {
-+			hints[index].pid = pid;
-+			hints[index].pos = 0;
-+		}
-+		if (mc_reclaim_slice(p, &hints[index].pos, mode))
-+			misses = 0;
-+		else
-+			misses++;
++		hint = &mc_hints[hash_32(pid, 8)];
++		if (!mc_same_task(hint, pid, p->start_boottime))
++			*hint = (struct mc_hint){ .pid = pid, .birth = p->start_boottime };
++		started = ktime_get_ns();
++		freed = mc_reclaim_slice(p, &hint->pos, mode);
++		atomic64_add(ktime_get_ns() - started, &mc_slice_ns);
++		atomic64_inc(&mc_slices);
++		mc_update_hint(hint, freed, ktime_get_boottime_ns());
 +		put_task_struct(p);
-+		if (!hints[index].pos || ++slices >= 8) {
++		if (!hint->pos || (!freed && !hint->empty) || ++slices >= 8) {
 +			after = pid;
 +			slices = 0;
 +		}
-+		if (misses >= 8)
-+			misses = 0;
-+		else
-+			delay = mode == MC_IDLE ? 64 : 250;
++		delay = mc_slice_delay(mode, freed, &misses, &level);
 +sleep:
-+		msleep_interruptible(delay);
-+		try_to_freeze();
++		wait_event_freezable_timeout(mc_wait,
++			kthread_should_stop() || (mode && READ_ONCE(mc_mode) != mode) ||
++			!READ_ONCE(mc_async), msecs_to_jiffies(delay));
 +	}
 +	return 0;
 +}
@@ -1287,6 +1451,8 @@ index 000000000..59df2a99e
 +	&proactive_stat_attr.attr,
 +#ifdef CONFIG_MEMCOMP_DEBUG_STATS
 +	&events_attr.attr,
++	&latency_enabled_attr.attr,
++	&latency_attr.attr,
 +#endif
 +	&enabled_attr.attr,
 +	&compressor_attr.attr,
@@ -1298,6 +1464,28 @@ index 000000000..59df2a99e
 +static const struct attribute_group mc_attr_group = {
 +	.attrs = mc_attrs,
 +};
++
++static int __init mc_init_codec(struct memcomp_pcpu *ctx, size_t bytes)
++{
++	struct crypto_comp *tfm;
++
++	mutex_init(&ctx->lock);
++	tfm = crypto_alloc_comp(mc_compressor, 0, 0);
++	if (IS_ERR(tfm))
++		return PTR_ERR(tfm);
++	ctx->tfm = tfm;
++	ctx->buf = kmalloc(bytes, GFP_KERNEL);
++	return ctx->buf ? 0 : -ENOMEM;
++}
++
++static void __init mc_free_codec(struct memcomp_pcpu *ctx)
++{
++	kfree(ctx->buf);
++	ctx->buf = NULL;
++	if (ctx->tfm)
++		crypto_free_comp(ctx->tfm);
++	ctx->tfm = NULL;
++}
 +
 +static int __init memcomp_init(void)
 +{
@@ -1315,20 +1503,11 @@ index 000000000..59df2a99e
 +	}
 +
 +	for_each_possible_cpu(cpu) {
-+		struct memcomp_pcpu *pcpu = per_cpu_ptr(&mc_pcpu, cpu);
-+
-+		mutex_init(&pcpu->lock);
-+		pcpu->tfm = crypto_alloc_comp(mc_compressor, 0, 0);
-+		if (IS_ERR(pcpu->tfm)) {
-+			err = PTR_ERR(pcpu->tfm);
-+			pcpu->tfm = NULL;
-+			pr_err("compressor '%s' unavailable (err=%d)\n",
-+			       mc_compressor, err);
-+			goto err_pcpu;
-+		}
-+		pcpu->buf = kmalloc(MEMCOMP_BUF_SIZE, GFP_KERNEL);
-+		if (!pcpu->buf) {
-+			err = -ENOMEM;
++		err = mc_init_codec(per_cpu_ptr(&mc_pcpu, cpu), MEMCOMP_BUF_SIZE);
++		if (!err)
++			err = mc_init_codec(per_cpu_ptr(&mc_decoder, cpu), PAGE_SIZE);
++		if (err) {
++			pr_err("codec %s init failed on CPU %d: %d\n", mc_compressor, cpu, err);
 +			goto err_pcpu;
 +		}
 +	}
@@ -1352,14 +1531,8 @@ index 000000000..59df2a99e
 +
 +err_pcpu:
 +	for_each_possible_cpu(cpu) {
-+		struct memcomp_pcpu *pcpu = per_cpu_ptr(&mc_pcpu, cpu);
-+
-+		kfree(pcpu->buf);
-+		pcpu->buf = NULL;
-+		if (pcpu->tfm) {
-+			crypto_free_comp(pcpu->tfm);
-+			pcpu->tfm = NULL;
-+		}
++		mc_free_codec(per_cpu_ptr(&mc_decoder, cpu));
++		mc_free_codec(per_cpu_ptr(&mc_pcpu, cpu));
 +	}
 +	zs_destroy_pool(mc_pool);
 +	mc_pool = NULL;

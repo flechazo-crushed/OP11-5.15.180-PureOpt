@@ -3115,6 +3115,13 @@ runs:
             --set-str MEMCOMP_DEFAULT_COMPRESSOR "$mc_algo"
         fi
         make LD="$COMMON_KERNEL_FOLDER/ld-wrapper" HOSTLD="$COMMON_KERNEL_FOLDER/ld-wrapper" O="$OUT" olddefconfig
+        if [[ $BUILD_ARG_OP_LTO == thin && $BUILD_ARG_ENABLE_MEMCOMP == true ]]; then
+          grep '^CONFIG_LTO' "$OUT/.config" || true
+          if ! grep -Fxq 'CONFIG_LTO_CLANG_THIN=y' "$OUT/.config" || grep -Fxq 'CONFIG_LTO_CLANG_FULL=y' "$OUT/.config"; then
+            echo '::error::ThinLTO requested but not selected after olddefconfig'
+            exit 1
+          fi
+        fi
         if [[ $BUILD_ARG_OP_LTO == full ]]; then
           grep '^CONFIG_LTO' "$OUT/.config" || true
           if ! grep -Fxq 'CONFIG_LTO_CLANG_FULL=y' "$OUT/.config" || grep -Fxq 'CONFIG_LTO_CLANG_THIN=y' "$OUT/.config"; then
