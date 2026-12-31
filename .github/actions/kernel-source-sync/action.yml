@@ -198,6 +198,43 @@ runs:
 
         print("::group::Download Manifest Archives")
         
+        SELF_HOSTED = os.getenv('OP_SELF_HOSTED') == 'true'
+        if SELF_HOSTED:
+            MAX_WORKERS = min(MAX_WORKERS, 3)
+
+        def sync_oneplus(name, rev, path, attempt):
+            # Only immutable OnePlusOSS revisions. Never cache a moving branch.
+            from pathlib import Path
+            import tempfile
+            cache = Path.home() / '.cache' / 'op11-source' / name
+            cache.mkdir(parents=True, exist_ok=True)
+            archive = cache / (rev + '.tar.gz')
+            with tempfile.TemporaryDirectory(dir=cache) as tmp:
+                fresh = Path(tmp) / 'source.tar.gz'
+                if not archive.exists():
+                    repo = 'https://github.com/OnePlusOSS/' + name
+                    if attempt < 3:
+                        url = (f'https://codeload.github.com/OnePlusOSS/{name}/tar.gz/{rev}'
+                               if attempt == 1 else f'{repo}/archive/{rev}.tar.gz')
+                        subprocess.run(['curl', '-q', '-fsSL', '--proto', '=https', '--http1.1',
+                                        '--connect-timeout', '25', '--speed-limit', '1024', '--speed-time', '90',
+                                        '--retry', '1', '--retry-all-errors', '-o', fresh, url], check=True)
+                    else:
+                        # Avoid codeload entirely if the archive host is unreachable.
+                        git = ['git', '-C', tmp, '-c', 'http.version=HTTP/1.1']
+                        subprocess.run(git + ['init', '-q'], check=True)
+                        subprocess.run(git + ['fetch', '--depth=1', '--no-tags', repo + '.git', rev], check=True, timeout=1800)
+                        subprocess.run(git + ['archive', '--format=tar.gz', '--prefix=src/', '-o', fresh, rev], check=True)
+                    subprocess.run(['gzip', '-t', fresh], check=True)
+                    fresh.replace(archive)
+                else:
+                    print(f'Using cached {name} at {rev}')
+                try:
+                    subprocess.run(['tar', '-xzf', archive, '--no-same-owner', '--strip-components=1', '-C', path], check=True)
+                except subprocess.CalledProcessError:
+                    archive.unlink(missing_ok=True)
+                    raise
+
         def sync_project(task):
             name, path, url, strip, rev = task
             if path not in ["./", "."]:
@@ -268,7 +305,11 @@ runs:
                                 print(f"::error::[FATAL ERROR] Please Run Mirror Toolchain Workflow or select sync toolchain during build!!!")
                                 return False
                     
-                    if found_in_cache:
+                    if (SELF_HOSTED and url.startswith('https://github.com/OnePlusOSS/')
+                            and name.isidentifier() and len(rev) == 40
+                            and all(c in '0123456789abcdef' for c in rev)):
+                        sync_oneplus(name, rev, path, attempt)
+                    elif found_in_cache:
                         parts = sorted(glob.glob(os.path.join(shm_workspace, f"*.part*")))
                         source = f"cat {' '.join(parts)} | " if parts else f"cat {os.path.join(shm_workspace, base_filename)} | "
                         extract_cmd = f"{source} tar -I 'pigz -p {NPROC} -b 256' -x --record-size=1M --no-same-owner -C {path} {strip}"
