@@ -18,9 +18,20 @@ on:
           - thin
           - full
       enable_lz4kd:
-        description: 'Enable LZ4KD + built-in ZRAM (blacklists stock zram/hybridswap modules)'
+        description: 'Enable LZ4KD + built-in ZRAM (blacklists stock zram/hybridswap modules; mutually exclusive with enable_memcomp)'
         type: boolean
         default: true
+      enable_memcomp:
+        description: 'Experimental: Enable 5.15 memcomp in-memory compressed anon reclaim (disables ZRAM; set enable_lz4kd=false)'
+        type: boolean
+        default: false
+      memcomp_compressor:
+        description: 'Default memcomp compressor when enable_memcomp=true'
+        type: choice
+        default: 'lz4'
+        options:
+          - lz4
+          - zstd
       rekernel_module:
         description: 'Build Re-Kernel module (for NoActive / Freezeit)'
         type: boolean
@@ -70,14 +81,18 @@ jobs:
       - name: Load OP11-5.15.180 config
         id: cfg
         run: |
+          if [ "${{ inputs.enable_memcomp }}" = "true" ] && [ "${{ inputs.enable_lz4kd }}" = "true" ]; then
+            echo "::error::enable_memcomp and enable_lz4kd are mutually exclusive (memcomp requires CONFIG_ZRAM=n). Set enable_lz4kd=false when testing memcomp."
+            exit 1
+          fi
           BLACKLIST=""
-          if [ "${{ inputs.enable_lz4kd }}" = "true" ]; then
+          if [ "${{ inputs.enable_lz4kd }}" = "true" ] || [ "${{ inputs.enable_memcomp }}" = "true" ]; then
             BLACKLIST="zram,zsmalloc,oplus_bsp_hybridswap_zram,oplus_bsp_zsmalloc"
           fi
           CONFIG_JSON=$(jq -c --arg lto "${{ inputs.lto_mode }}" --arg bl "$BLACKLIST" \
             '.lto = $lto | .blacklist_modules = $bl' configs/OP11-5.15.180.json)
           echo "config_json=$CONFIG_JSON" >> "$GITHUB_OUTPUT"
-          echo "Loaded config with lto=${{ inputs.lto_mode }}, blacklist_modules=$BLACKLIST"
+          echo "Loaded config with lto=${{ inputs.lto_mode }}, memcomp=${{ inputs.enable_memcomp }}, blacklist_modules=$BLACKLIST"
 
       - name: Build OnePlus 11 5.15.180 PureOpt Kernel
         id: build
@@ -105,6 +120,8 @@ jobs:
           ksu_branch_or_hash: ''
           optimize_level: ${{ inputs.optimize_level }}
           enable_lz4kd: ${{ inputs.enable_lz4kd }}
+          enable_memcomp: ${{ inputs.enable_memcomp }}
+          memcomp_compressor: ${{ inputs.memcomp_compressor }}
           susfs_ref: 'off'
           rekernel_module: ${{ inputs.rekernel_module }}
           enable_vpnhide: false

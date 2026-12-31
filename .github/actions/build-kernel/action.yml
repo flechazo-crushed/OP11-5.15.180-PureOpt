@@ -98,6 +98,16 @@ inputs:
     required: false
     type: boolean
     default: false
+  enable_memcomp:
+    description: 'Experimental: Patch 5.15 memcomp in-memory compressed anon reclaim (requires ZRAM=n)'
+    required: false
+    type: boolean
+    default: false
+  memcomp_compressor:
+    description: 'Default compressor for memcomp (lz4 or zstd)'
+    required: false
+    type: string
+    default: 'lz4'
   github_token:
     description: 'GitHub Token'
     required: true
@@ -2726,6 +2736,38 @@ runs:
         echo "✅ LZ4KD + Built-in ZRAM setup completed"
         echo "::endgroup::"
 
+    - name: 🧪 Add memcomp 5.15 MVP (Experimental)
+      if: ${{ inputs.enable_memcomp == 'true' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "::group::Add memcomp 5.15 MVP"
+        if [ "${{ inputs.enable_lz4kd }}" = "true" ]; then
+          echo "::error::enable_memcomp cannot be combined with enable_lz4kd"
+          exit 1
+        fi
+        cd "$COMMON_KERNEL_FOLDER"
+        PATCH_FILE="$GITHUB_WORKSPACE/patches/5.15/memcomp_5.15_mvp.patch"
+        if [ ! -f "$PATCH_FILE" ]; then
+          echo "::error::Missing patch file: $PATCH_FILE"
+          exit 1
+        fi
+        git apply "$PATCH_FILE"
+
+        DEFCONFIG="$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+        sed -i '/^CONFIG_ZSMALLOC=/d; /^CONFIG_ZRAM=/d; /^# CONFIG_ZRAM is not set/d; /^CONFIG_ZSWAP=/d; /^# CONFIG_ZSWAP is not set/d; /^CONFIG_MEMCOMP/d' "$DEFCONFIG"
+        {
+          echo "# CONFIG_ZRAM is not set"
+          echo "# CONFIG_ZSWAP is not set"
+          echo "CONFIG_ZSMALLOC=y"
+          echo "CONFIG_MEMCOMP=y"
+          echo "CONFIG_MEMCOMP_DEFAULT_COMPRESSOR=\"${{ inputs.memcomp_compressor }}\""
+        } >> "$DEFCONFIG"
+
+        echo "EXTRA_REQUIRED_SYMS=${EXTRA_REQUIRED_SYMS:-} CONFIG_ZSMALLOC CONFIG_MEMCOMP" >> "$GITHUB_ENV"
+        echo "✅ memcomp 5.15 MVP setup completed (compressor=${{ inputs.memcomp_compressor }})"
+        echo "::endgroup::"
+
     - name: Build Kernel
       id: build_kernel_step
       shell: bash
@@ -3530,9 +3572,13 @@ runs:
         # omitted when there is no engine to name; SUSFS is an addon on top and
         # its version goes in the release notes and the build summary, not here.
         if [ "${{ inputs.ksu_type }}" = "NONE" ]; then
-          LZ4KD_TAG=""
-          [ "${{ inputs.enable_lz4kd }}" = "true" ] && LZ4KD_TAG="_LZ4KD"
-          ZIP_NAME="AK3_${ZIP_MODEL}_${KERNEL_FULL_VER}_PureOpt_${{ inputs.optimize_level }}${LZ4KD_TAG}.zip"
+          MEM_TAG=""
+          if [ "${{ inputs.enable_memcomp }}" = "true" ]; then
+            MEM_TAG="_MEMCOMP_${{ inputs.memcomp_compressor }}"
+          elif [ "${{ inputs.enable_lz4kd }}" = "true" ]; then
+            MEM_TAG="_LZ4KD"
+          fi
+          ZIP_NAME="AK3_${ZIP_MODEL}_${KERNEL_FULL_VER}_PureOpt_${{ inputs.optimize_level }}${MEM_TAG}.zip"
         else
           ZIP_NAME="AK3_${ZIP_MODEL}_${KERNEL_FULL_VER}_${{ inputs.ksu_type }}_${KSUVER:-unknown}${NMVER:+_NMS_$NMVER}.zip"
         fi

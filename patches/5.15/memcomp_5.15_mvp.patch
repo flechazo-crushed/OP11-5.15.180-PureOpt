@@ -1,0 +1,1042 @@
+diff --git a/fs/proc/task_mmu.c b/fs/proc/task_mmu.c
+index aa47414c0..9b35d5d0e 100644
+--- a/fs/proc/task_mmu.c
++++ b/fs/proc/task_mmu.c
+@@ -16,6 +16,7 @@
+ #include <linux/swap.h>
+ #include <linux/sched/mm.h>
+ #include <linux/swapops.h>
++#include <linux/memcomp.h>
+ #include <linux/mmu_notifier.h>
+ #include <linux/page_idle.h>
+ #include <linux/shmem_fs.h>
+@@ -548,6 +549,19 @@ static void smaps_pte_entry(pte_t *pte, unsigned long addr,
+ 			if (mapcount >= 2) {
+ 				u64 pss_delta = (u64)PAGE_SIZE << PSS_SHIFT;
+ 
++				do_div(pss_delta, mapcount);
++				mss->swap_pss += pss_delta;
++			} else {
++				mss->swap_pss += (u64)PAGE_SIZE << PSS_SHIFT;
++			}
++		} else if (is_memcomp_entry(swpent)) {
++			int mapcount;
++
++			mss->swap += PAGE_SIZE;
++			mapcount = memcomp_entry_mapcount(swpent);
++			if (mapcount >= 2) {
++				u64 pss_delta = (u64)PAGE_SIZE << PSS_SHIFT;
++
+ 				do_div(pss_delta, mapcount);
+ 				mss->swap_pss += pss_delta;
+ 			} else {
+diff --git a/include/linux/memcomp.h b/include/linux/memcomp.h
+new file mode 100644
+index 000000000..999dd4f8b
+--- /dev/null
++++ b/include/linux/memcomp.h
+@@ -0,0 +1,56 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_MEMCOMP_H
++#define _LINUX_MEMCOMP_H
++
++#include <linux/mm_types.h>
++#include <linux/types.h>
++
++#ifdef CONFIG_MEMCOMP
++
++bool memcomp_enabled(void);
++bool memcomp_anon_reclaim_enabled(void);
++bool memcomp_reclaim_anon_page(struct page *page);
++vm_fault_t memcomp_do_fault(struct vm_fault *vmf, swp_entry_t entry);
++int memcomp_dup_entry(swp_entry_t entry);
++void memcomp_put_entry(swp_entry_t entry);
++int memcomp_entry_mapcount(swp_entry_t entry);
++
++#else /* !CONFIG_MEMCOMP */
++
++static inline bool memcomp_enabled(void)
++{
++	return false;
++}
++
++static inline bool memcomp_anon_reclaim_enabled(void)
++{
++	return false;
++}
++
++static inline bool memcomp_reclaim_anon_page(struct page *page)
++{
++	return false;
++}
++
++static inline vm_fault_t memcomp_do_fault(struct vm_fault *vmf,
++					  swp_entry_t entry)
++{
++	return VM_FAULT_SIGBUS;
++}
++
++static inline int memcomp_dup_entry(swp_entry_t entry)
++{
++	return -EINVAL;
++}
++
++static inline void memcomp_put_entry(swp_entry_t entry)
++{
++}
++
++static inline int memcomp_entry_mapcount(swp_entry_t entry)
++{
++	return 0;
++}
++
++#endif /* CONFIG_MEMCOMP */
++#endif /* _LINUX_MEMCOMP_H */
+diff --git a/include/linux/swap.h b/include/linux/swap.h
+index fa17b770b..9d117581a 100644
+--- a/include/linux/swap.h
++++ b/include/linux/swap.h
+@@ -100,9 +100,19 @@ static inline int current_is_kswapd(void)
+ #define SWP_HWPOISON_NUM 0
+ #endif
+ 
++/*
++ * In-memory compressed anonymous pages (memcomp).
++ */
++#ifdef CONFIG_MEMCOMP
++#define SWP_MEMCOMP_NUM 1
++#define SWP_MEMCOMP		(MAX_SWAPFILES + SWP_HWPOISON_NUM + SWP_MIGRATION_NUM + SWP_DEVICE_NUM)
++#else
++#define SWP_MEMCOMP_NUM 0
++#endif
++
+ #define MAX_SWAPFILES \
+ 	((1 << MAX_SWAPFILES_SHIFT) - SWP_DEVICE_NUM - \
+-	SWP_MIGRATION_NUM - SWP_HWPOISON_NUM)
++	SWP_MIGRATION_NUM - SWP_HWPOISON_NUM - SWP_MEMCOMP_NUM)
+ 
+ /*
+  * Magic header for a swap area. The first part of the union is
+diff --git a/include/linux/swapops.h b/include/linux/swapops.h
+index d356ab404..bee5da85c 100644
+--- a/include/linux/swapops.h
++++ b/include/linux/swapops.h
+@@ -387,8 +387,30 @@ static inline void num_poisoned_pages_inc(void)
+ }
+ #endif
+ 
++#ifdef CONFIG_MEMCOMP
++static inline swp_entry_t make_memcomp_entry(unsigned long token)
++{
++	return swp_entry(SWP_MEMCOMP, token);
++}
++
++static inline bool is_memcomp_entry(swp_entry_t entry)
++{
++	return swp_type(entry) == SWP_MEMCOMP;
++}
++#else
++static inline swp_entry_t make_memcomp_entry(unsigned long token)
++{
++	return swp_entry(0, 0);
++}
++
++static inline bool is_memcomp_entry(swp_entry_t entry)
++{
++	return false;
++}
++#endif
++
+ #if defined(CONFIG_MEMORY_FAILURE) || defined(CONFIG_MIGRATION) || \
+-    defined(CONFIG_DEVICE_PRIVATE)
++    defined(CONFIG_DEVICE_PRIVATE) || defined(CONFIG_MEMCOMP)
+ static inline int non_swap_entry(swp_entry_t entry)
+ {
+ 	return swp_type(entry) >= MAX_SWAPFILES;
+diff --git a/mm/Kconfig b/mm/Kconfig
+index 873432806..11dbadaad 100644
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -1006,4 +1006,23 @@ config CONT_PTE_HUGEPAGE_64K_ZRAM
+ 	help
+ 	  Cont Pte Hugepage support 64K ZRAM
+ 
++config MEMCOMP
++	bool "In-memory compressed backing store for reclaimed pages (memcomp)"
++	depends on 64BIT && SWAP && MMU && !ZRAM && !ZSWAP
++	select ZSMALLOC
++	select CRYPTO
++	help
++	  Compress reclaimed anonymous pages directly in memory using zsmalloc
++	  without a swap block device, replacing page table entries with
++	  SWP_MEMCOMP tokens. Cannot be enabled together with ZRAM or ZSWAP.
++
++config MEMCOMP_DEFAULT_COMPRESSOR
++	string "Default memcomp compressor"
++	depends on MEMCOMP
++	default "lz4"
++	help
++	  Default kernel crypto compressor algorithm used by memcomp (e.g.
++	  "lz4" or "zstd"). Must be built into the kernel. Can be overridden
++	  at boot via memcomp.compressor=<name>.
++
+ endmenu
+diff --git a/mm/Makefile b/mm/Makefile
+index cd2b3d16f..dd56054b7 100644
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -148,3 +148,4 @@ obj-$(CONFIG_HAVE_BOOTMEM_INFO_NODE) += bootmem_info.o
+ obj-$(CONFIG_GENERIC_IOREMAP) += ioremap.o
+ obj-$(CONFIG_CONT_PTE_HUGEPAGE) += cont_pte_hugepage.o
+ obj-$(CONFIG_BLOCKIO_UX_OPT) += fileprotect.o
++obj-$(CONFIG_MEMCOMP) += memcomp.o
+diff --git a/mm/hmm.c b/mm/hmm.c
+index 3af995c81..77811e760 100644
+--- a/mm/hmm.c
++++ b/mm/hmm.c
+@@ -267,6 +267,9 @@ static int hmm_vma_handle_pte(struct mm_walk *walk, unsigned long addr,
+ 		if (!non_swap_entry(entry))
+ 			goto fault;
+ 
++		if (is_memcomp_entry(entry))
++			goto fault;
++
+ 		if (is_device_private_entry(entry))
+ 			goto fault;
+ 
+diff --git a/mm/madvise.c b/mm/madvise.c
+index d52f25b29..10cf77b97 100644
+--- a/mm/madvise.c
++++ b/mm/madvise.c
+@@ -30,6 +30,7 @@
+ #include <linux/pagewalk.h>
+ #include <linux/swap.h>
+ #include <linux/swapops.h>
++#include <linux/memcomp.h>
+ #include <linux/shmem_fs.h>
+ #include <linux/mmu_notifier.h>
+ #include <trace/hooks/mm.h>
+@@ -709,6 +710,12 @@ static int madvise_free_pte_range(pmd_t *pmd, unsigned long addr,
+ 			swp_entry_t entry;
+ 
+ 			entry = pte_to_swp_entry(ptent);
++			if (is_memcomp_entry(entry)) {
++				nr_swap--;
++				memcomp_put_entry(entry);
++				pte_clear_not_present_full(mm, addr, pte, tlb->fullmm);
++				continue;
++			}
+ 			if (non_swap_entry(entry))
+ 				continue;
+ 			nr_swap--;
+diff --git a/mm/memcomp.c b/mm/memcomp.c
+new file mode 100644
+index 000000000..38a397bf2
+--- /dev/null
++++ b/mm/memcomp.c
+@@ -0,0 +1,683 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * memcomp - in-memory compressed backing store for reclaimed anonymous pages
++ *
++ * Adapted MVP for Linux 5.15 (OnePlus 11 / android13-5.15.180 PureOpt),
++ * inspired by nakixii/memcomp (RFC v1 for Linux 6.12).
++ *
++ * Reclaimed 4KB anonymous pages are frozen via migration PTEs, compressed
++ * with the kernel crypto compressor into a zsmalloc pool, and replaced in
++ * page tables with SWP_MEMCOMP tokens. Zero-filled pages use a dedicated
++ * zero token without allocating a slot or pool object.
++ */
++
++#define pr_fmt(fmt) "memcomp: " fmt
++
++#include <linux/atomic.h>
++#include <linux/crypto.h>
++#include <linux/highmem.h>
++#include <linux/init.h>
++#include <linux/kobject.h>
++#include <linux/memcomp.h>
++#include <linux/memcontrol.h>
++#include <linux/migrate.h>
++#include <linux/mm.h>
++#include <linux/mm_inline.h>
++#include <linux/moduleparam.h>
++#include <linux/mutex.h>
++#include <linux/page-flags.h>
++#include <linux/pagemap.h>
++#include <linux/percpu.h>
++#include <linux/refcount.h>
++#include <linux/rmap.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++#include <linux/swap.h>
++#include <linux/swapops.h>
++#include <linux/sysfs.h>
++#include <linux/xarray.h>
++#include <linux/zsmalloc.h>
++#include <asm/cacheflush.h>
++
++#include "internal.h"
++
++/*
++ * Token 0 is invalid.
++ * Token 1 represents any zero-filled page (no slot / no zsmalloc allocation).
++ * Tokens >= 2 index struct memcomp_slot entries in mc_slots.
++ */
++#define MEMCOMP_ZERO_TOKEN	1UL
++#define MEMCOMP_TOKEN_MIN	2UL
++#define MEMCOMP_TOKEN_MAX	((1UL << 30) - 1)
++
++/* Reject pages that do not compress enough to justify pool overhead. */
++#define MEMCOMP_MAX_COMP_SIZE	(PAGE_SIZE - 512)
++#define MEMCOMP_BUF_SIZE	(PAGE_SIZE * 2)
++
++struct memcomp_slot {
++	spinlock_t lock;
++	unsigned long zs_handle;
++	u16 comp_len;
++	u16 reserved;
++	refcount_t refcount;
++};
++
++struct memcomp_pcpu {
++	struct mutex lock;
++	struct crypto_comp *tfm;
++	u8 *buf;
++};
++
++static char mc_compressor[32] = CONFIG_MEMCOMP_DEFAULT_COMPRESSOR;
++module_param_string(compressor, mc_compressor, sizeof(mc_compressor), 0444);
++
++static bool mc_ready __read_mostly;
++static atomic_t mc_enabled = ATOMIC_INIT(1);
++
++static struct zs_pool *mc_pool __read_mostly;
++static struct kmem_cache *mc_slot_cache __read_mostly;
++static DEFINE_XARRAY_ALLOC(mc_slots);
++static DEFINE_PER_CPU(struct memcomp_pcpu, mc_pcpu);
++
++static atomic64_t mc_stored_pages = ATOMIC64_INIT(0);
++static atomic64_t mc_zero_pages = ATOMIC64_INIT(0);
++static atomic64_t mc_compressed_bytes = ATOMIC64_INIT(0);
++static atomic64_t mc_reclaimed_pages = ATOMIC64_INIT(0);
++static atomic64_t mc_fault_pages = ATOMIC64_INIT(0);
++static atomic64_t mc_failed_pages = ATOMIC64_INIT(0);
++
++bool memcomp_enabled(void)
++{
++	return likely(mc_ready) && atomic_read(&mc_enabled) != 0;
++}
++
++bool memcomp_anon_reclaim_enabled(void)
++{
++	return memcomp_enabled();
++}
++
++static struct memcomp_slot *memcomp_get_slot(unsigned long token)
++{
++	struct memcomp_slot *slot;
++	unsigned long flags;
++
++	xa_lock_irqsave(&mc_slots, flags);
++	slot = xa_load(&mc_slots, token);
++	if (slot && !refcount_inc_not_zero(&slot->refcount))
++		slot = NULL;
++	xa_unlock_irqrestore(&mc_slots, flags);
++
++	return slot;
++}
++
++static void memcomp_free_slot(unsigned long token, struct memcomp_slot *slot)
++{
++	unsigned long flags;
++	unsigned long handle;
++	u16 comp_len;
++
++	xa_lock_irqsave(&mc_slots, flags);
++	if (xa_load(&mc_slots, token) == slot)
++		__xa_erase(&mc_slots, token);
++	xa_unlock_irqrestore(&mc_slots, flags);
++
++	spin_lock(&slot->lock);
++	handle = slot->zs_handle;
++	comp_len = slot->comp_len;
++	slot->zs_handle = 0;
++	slot->comp_len = 0;
++	spin_unlock(&slot->lock);
++
++	if (handle) {
++		zs_free(mc_pool, handle);
++		atomic64_sub(comp_len, &mc_compressed_bytes);
++		atomic64_dec(&mc_stored_pages);
++	}
++
++	kmem_cache_free(mc_slot_cache, slot);
++}
++
++static void memcomp_put_slot(unsigned long token, struct memcomp_slot *slot)
++{
++	if (refcount_dec_and_test(&slot->refcount))
++		memcomp_free_slot(token, slot);
++}
++
++int memcomp_dup_entry(swp_entry_t entry)
++{
++	unsigned long token = swp_offset(entry);
++	struct memcomp_slot *slot;
++
++	if (token == MEMCOMP_ZERO_TOKEN) {
++		atomic64_inc(&mc_zero_pages);
++		return 0;
++	}
++
++	slot = memcomp_get_slot(token);
++	if (unlikely(!slot))
++		return -ENOENT;
++
++	return 0;
++}
++
++void memcomp_put_entry(swp_entry_t entry)
++{
++	unsigned long token = swp_offset(entry);
++	struct memcomp_slot *slot;
++	unsigned long flags;
++	bool last = false;
++
++	if (token == MEMCOMP_ZERO_TOKEN) {
++		atomic64_dec(&mc_zero_pages);
++		return;
++	}
++
++	xa_lock_irqsave(&mc_slots, flags);
++	slot = xa_load(&mc_slots, token);
++	if (slot && refcount_dec_and_test(&slot->refcount)) {
++		__xa_erase(&mc_slots, token);
++		last = true;
++	}
++	xa_unlock_irqrestore(&mc_slots, flags);
++
++	if (last) {
++		unsigned long handle;
++		u16 comp_len;
++
++		spin_lock(&slot->lock);
++		handle = slot->zs_handle;
++		comp_len = slot->comp_len;
++		slot->zs_handle = 0;
++		slot->comp_len = 0;
++		spin_unlock(&slot->lock);
++
++		if (handle) {
++			zs_free(mc_pool, handle);
++			atomic64_sub(comp_len, &mc_compressed_bytes);
++			atomic64_dec(&mc_stored_pages);
++		}
++		kmem_cache_free(mc_slot_cache, slot);
++	}
++}
++
++int memcomp_entry_mapcount(swp_entry_t entry)
++{
++	unsigned long token = swp_offset(entry);
++	struct memcomp_slot *slot;
++	unsigned long flags;
++	int count = 0;
++
++	if (token == MEMCOMP_ZERO_TOKEN)
++		return 1;
++
++	xa_lock_irqsave(&mc_slots, flags);
++	slot = xa_load(&mc_slots, token);
++	if (slot)
++		count = refcount_read(&slot->refcount);
++	xa_unlock_irqrestore(&mc_slots, flags);
++
++	return count;
++}
++
++struct memcomp_replace_ctx {
++	struct page *page;
++	swp_entry_t entry;
++	struct memcomp_slot *slot;
++	unsigned int installed;
++};
++
++static bool memcomp_replace_one_pte(struct page *page,
++				    struct vm_area_struct *vma,
++				    unsigned long addr, void *arg)
++{
++	struct memcomp_replace_ctx *ctx = arg;
++	struct page_vma_mapped_walk pvmw = {
++		.page = ctx->page,
++		.vma = vma,
++		.address = addr,
++		.flags = PVMW_SYNC | PVMW_MIGRATION,
++	};
++
++	while (page_vma_mapped_walk(&pvmw)) {
++		struct mm_struct *mm = vma->vm_mm;
++		pte_t old_pte, swp_pte;
++
++		if (unlikely(!pvmw.pte))
++			continue;
++
++		old_pte = *pvmw.pte;
++		swp_pte = swp_entry_to_pte(ctx->entry);
++		if (pte_swp_soft_dirty(old_pte))
++			swp_pte = pte_swp_mksoft_dirty(swp_pte);
++		if (pte_swp_uffd_wp(old_pte))
++			swp_pte = pte_swp_mkuffd_wp(swp_pte);
++
++		if (ctx->slot)
++			refcount_inc(&ctx->slot->refcount);
++		else
++			atomic64_inc(&mc_zero_pages);
++
++		dec_mm_counter(mm, MM_ANONPAGES);
++		inc_mm_counter(mm, MM_SWAPENTS);
++		set_pte_at(mm, pvmw.address, pvmw.pte, swp_pte);
++		ctx->installed++;
++	}
++
++	return true;
++}
++
++static int memcomp_compress_page(struct page *page, unsigned long *out_handle,
++				 u16 *out_len)
++{
++	struct memcomp_pcpu *pcpu;
++	void *src, *dst;
++	unsigned int dlen = MEMCOMP_BUF_SIZE;
++	unsigned long handle;
++	int ret;
++
++	pcpu = per_cpu_ptr(&mc_pcpu, raw_smp_processor_id());
++	mutex_lock(&pcpu->lock);
++
++	if (unlikely(!pcpu->tfm || !pcpu->buf)) {
++		mutex_unlock(&pcpu->lock);
++		return -ENODEV;
++	}
++
++	src = kmap_local_page(page);
++	ret = crypto_comp_compress(pcpu->tfm, src, PAGE_SIZE, pcpu->buf, &dlen);
++	kunmap_local(src);
++
++	if (ret || dlen == 0 || dlen > MEMCOMP_MAX_COMP_SIZE) {
++		mutex_unlock(&pcpu->lock);
++		return -E2BIG;
++	}
++
++	handle = zs_malloc(mc_pool, dlen, GFP_NOWAIT | __GFP_NOWARN);
++	if (!handle) {
++		mutex_unlock(&pcpu->lock);
++		return -ENOMEM;
++	}
++
++	dst = zs_map_object(mc_pool, handle, ZS_MM_WO);
++	memcpy(dst, pcpu->buf, dlen);
++	zs_unmap_object(mc_pool, handle);
++
++	mutex_unlock(&pcpu->lock);
++
++	*out_handle = handle;
++	*out_len = (u16)dlen;
++	return 0;
++}
++
++static int memcomp_decompress_slot(struct memcomp_slot *slot, struct page *page)
++{
++	struct memcomp_pcpu *pcpu;
++	unsigned long handle;
++	u16 comp_len;
++	void *src, *dst;
++	unsigned int dlen = PAGE_SIZE;
++	int ret;
++
++	pcpu = per_cpu_ptr(&mc_pcpu, raw_smp_processor_id());
++	mutex_lock(&pcpu->lock);
++
++	if (unlikely(!pcpu->tfm || !pcpu->buf)) {
++		mutex_unlock(&pcpu->lock);
++		return -ENODEV;
++	}
++
++	spin_lock(&slot->lock);
++	handle = slot->zs_handle;
++	comp_len = slot->comp_len;
++	if (unlikely(!handle || comp_len == 0 || comp_len > MEMCOMP_BUF_SIZE)) {
++		spin_unlock(&slot->lock);
++		mutex_unlock(&pcpu->lock);
++		return -ENOENT;
++	}
++	src = zs_map_object(mc_pool, handle, ZS_MM_RO);
++	memcpy(pcpu->buf, src, comp_len);
++	zs_unmap_object(mc_pool, handle);
++	spin_unlock(&slot->lock);
++
++	dst = kmap_local_page(page);
++	ret = crypto_comp_decompress(pcpu->tfm, pcpu->buf, comp_len, dst, &dlen);
++	kunmap_local(dst);
++
++	mutex_unlock(&pcpu->lock);
++
++	if (ret || dlen != PAGE_SIZE)
++		return -EIO;
++
++	return 0;
++}
++
++static bool memcomp_page_is_zero(struct page *page)
++{
++	void *src;
++	bool is_zero;
++
++	src = kmap_local_page(page);
++	is_zero = (memchr_inv(src, 0, PAGE_SIZE) == NULL);
++	kunmap_local(src);
++	return is_zero;
++}
++
++/*
++ * Reclaim a locked, isolated 4KB anonymous page into memcomp.
++ *
++ * Caller must hold page lock. On success, all PTEs referencing @page are
++ * replaced with SWP_MEMCOMP tokens and @page has zero mappings and refcount 1
++ * (ready to be frozen and freed). On failure, all migration PTEs are restored
++ * to @page without data loss.
++ */
++bool memcomp_reclaim_anon_page(struct page *page)
++{
++	struct memcomp_slot *slot = NULL;
++	unsigned long handle = 0;
++	u16 comp_len = 0;
++	u32 id = 0;
++	swp_entry_t entry;
++	struct memcomp_replace_ctx ctx;
++	struct rmap_walk_control rwc;
++	bool is_zero;
++
++	if (!memcomp_enabled())
++		return false;
++
++	if (PageTransCompound(page) || PageHuge(page) || PageKsm(page) ||
++	    PageSwapCache(page) || !PageAnon(page) || !PageSwapBacked(page))
++		return false;
++
++	if (!page_mapped(page) || page_maybe_dma_pinned(page))
++		return false;
++
++	/*
++	 * Replace all PTEs with migration entries so concurrent readers/writers
++	 * wait on the page lock and cannot mutate the page while we compress it.
++	 */
++	try_to_migrate(page, TTU_BATCH_FLUSH);
++	if (page_mapped(page))
++		goto rollback;
++
++	try_to_unmap_flush_dirty();
++
++	/* Only the reclaim isolation reference may remain. */
++	if (page_ref_count(page) != 1)
++		goto rollback;
++
++	is_zero = memcomp_page_is_zero(page);
++	if (is_zero) {
++		entry = make_memcomp_entry(MEMCOMP_ZERO_TOKEN);
++	} else {
++		if (memcomp_compress_page(page, &handle, &comp_len))
++			goto rollback;
++
++		slot = kmem_cache_alloc(mc_slot_cache, GFP_NOWAIT | __GFP_NOWARN);
++		if (!slot)
++			goto rollback_pool;
++
++		spin_lock_init(&slot->lock);
++		slot->zs_handle = handle;
++		slot->comp_len = comp_len;
++		slot->reserved = 0;
++		/* Temporary reference held until PTE replacement completes. */
++		refcount_set(&slot->refcount, 1);
++
++		if (xa_alloc_irq(&mc_slots, &id, slot,
++				 XA_LIMIT(MEMCOMP_TOKEN_MIN, MEMCOMP_TOKEN_MAX),
++				 GFP_NOWAIT | __GFP_NOWARN))
++			goto rollback_slot;
++
++		atomic64_add(comp_len, &mc_compressed_bytes);
++		atomic64_inc(&mc_stored_pages);
++		entry = make_memcomp_entry(id);
++	}
++
++	ctx.page = page;
++	ctx.entry = entry;
++	ctx.slot = slot;
++	ctx.installed = 0;
++
++	rwc = (struct rmap_walk_control) {
++		.rmap_one = memcomp_replace_one_pte,
++		.arg = &ctx,
++	};
++	rmap_walk(page, &rwc);
++
++	/* Drop our temporary installation reference. */
++	if (slot)
++		memcomp_put_slot(id, slot);
++
++	atomic64_inc(&mc_reclaimed_pages);
++	return true;
++
++rollback_slot:
++	kmem_cache_free(mc_slot_cache, slot);
++rollback_pool:
++	if (handle)
++		zs_free(mc_pool, handle);
++rollback:
++	remove_migration_ptes(page, page, false);
++	atomic64_inc(&mc_failed_pages);
++	return false;
++}
++
++vm_fault_t memcomp_do_fault(struct vm_fault *vmf, swp_entry_t entry)
++{
++	struct vm_area_struct *vma = vmf->vma;
++	unsigned long token = swp_offset(entry);
++	struct memcomp_slot *slot = NULL;
++	struct page *page;
++	pte_t pte;
++	int err;
++
++	if (unlikely(!mc_ready))
++		return VM_FAULT_SIGBUS;
++
++	if (unlikely(anon_vma_prepare(vma)))
++		return VM_FAULT_OOM;
++
++	if (token == MEMCOMP_ZERO_TOKEN) {
++		page = alloc_zeroed_user_highpage_movable(vma, vmf->address);
++		if (!page)
++			return VM_FAULT_OOM;
++		if (mem_cgroup_charge(page, vma->vm_mm, GFP_KERNEL)) {
++			put_page(page);
++			return VM_FAULT_OOM;
++		}
++	} else {
++		slot = memcomp_get_slot(token);
++		if (!slot) {
++			/* Another thread already faulted in or zapped this PTE. */
++			return 0;
++		}
++
++		page = alloc_page_vma(GFP_HIGHUSER_MOVABLE, vma, vmf->address);
++		if (!page) {
++			memcomp_put_slot(token, slot);
++			return VM_FAULT_OOM;
++		}
++
++		if (mem_cgroup_charge(page, vma->vm_mm, GFP_KERNEL)) {
++			put_page(page);
++			memcomp_put_slot(token, slot);
++			return VM_FAULT_OOM;
++		}
++
++		err = memcomp_decompress_slot(slot, page);
++		if (unlikely(err)) {
++			put_page(page);
++			memcomp_put_slot(token, slot);
++			return VM_FAULT_SIGBUS;
++		}
++	}
++
++	__SetPageUptodate(page);
++	SetPageSwapBacked(page);
++
++	vmf->pte = pte_offset_map_lock(vma->vm_mm, vmf->pmd, vmf->address,
++				       &vmf->ptl);
++	if (unlikely(!pte_same(*vmf->pte, vmf->orig_pte))) {
++		pte_unmap_unlock(vmf->pte, vmf->ptl);
++		put_page(page);
++		if (slot)
++			memcomp_put_slot(token, slot);
++		return 0;
++	}
++
++	pte = mk_pte(page, vma->vm_page_prot);
++	if ((vmf->flags & FAULT_FLAG_WRITE) && (vma->vm_flags & VM_WRITE))
++		pte = maybe_mkwrite(pte_mkdirty(pte), vma);
++	if (pte_swp_soft_dirty(vmf->orig_pte))
++		pte = pte_mksoft_dirty(pte);
++	if (pte_swp_uffd_wp(vmf->orig_pte))
++		pte = pte_mkuffd_wp(pte);
++
++	flush_icache_page(vma, page);
++	set_pte_at(vma->vm_mm, vmf->address, vmf->pte, pte);
++	page_add_new_anon_rmap(page, vma, vmf->address, false);
++	lru_cache_add_inactive_or_unevictable(page, vma);
++	inc_mm_counter(vma->vm_mm, MM_ANONPAGES);
++	dec_mm_counter(vma->vm_mm, MM_SWAPENTS);
++	update_mmu_cache(vma, vmf->address, vmf->pte);
++	pte_unmap_unlock(vmf->pte, vmf->ptl);
++
++	/* Drop the PTE's token reference and our temporary lookup reference. */
++	memcomp_put_entry(entry);
++	if (slot)
++		memcomp_put_slot(token, slot);
++
++	count_vm_event(PGMAJFAULT);
++	count_memcg_event_mm(vma->vm_mm, PGMAJFAULT);
++	atomic64_inc(&mc_fault_pages);
++	return VM_FAULT_MAJOR;
++}
++
++/* Sysfs interface under /sys/kernel/mm/memcomp */
++static ssize_t enabled_show(struct kobject *kobj, struct kobj_attribute *attr,
++			    char *buf)
++{
++	return sysfs_emit(buf, "%d\n", atomic_read(&mc_enabled));
++}
++
++static ssize_t enabled_store(struct kobject *kobj, struct kobj_attribute *attr,
++			     const char *buf, size_t count)
++{
++	bool val;
++	int ret;
++
++	ret = kstrtobool(buf, &val);
++	if (ret)
++		return ret;
++
++	atomic_set(&mc_enabled, val ? 1 : 0);
++	return count;
++}
++static struct kobj_attribute enabled_attr = __ATTR_RW(enabled);
++
++static ssize_t compressor_show(struct kobject *kobj,
++			       struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%s\n", mc_compressor);
++}
++static struct kobj_attribute compressor_attr = __ATTR_RO(compressor);
++
++static ssize_t stat_show(struct kobject *kobj, struct kobj_attribute *attr,
++			 char *buf)
++{
++	u64 stored = atomic64_read(&mc_stored_pages);
++	u64 zero = atomic64_read(&mc_zero_pages);
++	u64 logical = (stored + zero) * PAGE_SIZE;
++	u64 compressed = atomic64_read(&mc_compressed_bytes);
++	u64 pool_bytes = mc_pool ? (u64)zs_get_total_pages(mc_pool) * PAGE_SIZE : 0;
++
++	return sysfs_emit(buf,
++			  "logical_bytes %llu\n"
++			  "compressed_bytes %llu\n"
++			  "pool_bytes %llu\n"
++			  "stored_pages %llu\n"
++			  "zero_pages %llu\n"
++			  "reclaimed_pages %lld\n"
++			  "fault_pages %lld\n"
++			  "failed_pages %lld\n",
++			  logical, compressed, pool_bytes, stored, zero,
++			  atomic64_read(&mc_reclaimed_pages),
++			  atomic64_read(&mc_fault_pages),
++			  atomic64_read(&mc_failed_pages));
++}
++static struct kobj_attribute stat_attr = __ATTR_RO(stat);
++
++static struct attribute *mc_attrs[] = {
++	&enabled_attr.attr,
++	&compressor_attr.attr,
++	&stat_attr.attr,
++	NULL,
++};
++
++static const struct attribute_group mc_attr_group = {
++	.attrs = mc_attrs,
++};
++
++static int __init memcomp_init(void)
++{
++	struct kobject *mc_kobj;
++	int cpu, err;
++
++	mc_slot_cache = KMEM_CACHE(memcomp_slot, SLAB_PANIC);
++	mc_pool = zs_create_pool("memcomp");
++	if (!mc_pool) {
++		pr_err("failed to create zsmalloc pool\n");
++		err = -ENOMEM;
++		goto err_pool;
++	}
++
++	for_each_possible_cpu(cpu) {
++		struct memcomp_pcpu *pcpu = per_cpu_ptr(&mc_pcpu, cpu);
++
++		mutex_init(&pcpu->lock);
++		pcpu->tfm = crypto_alloc_comp(mc_compressor, 0, 0);
++		if (IS_ERR(pcpu->tfm)) {
++			err = PTR_ERR(pcpu->tfm);
++			pcpu->tfm = NULL;
++			pr_err("compressor '%s' unavailable (err=%d)\n",
++			       mc_compressor, err);
++			goto err_pcpu;
++		}
++		pcpu->buf = kmalloc(MEMCOMP_BUF_SIZE, GFP_KERNEL);
++		if (!pcpu->buf) {
++			err = -ENOMEM;
++			goto err_pcpu;
++		}
++	}
++
++	mc_kobj = kobject_create_and_add("memcomp", mm_kobj);
++	if (mc_kobj) {
++		if (sysfs_create_group(mc_kobj, &mc_attr_group))
++			pr_warn("failed to create sysfs attributes\n");
++	}
++
++	mc_ready = true;
++	pr_info("initialized (compressor=%s, max_comp_size=%lu)\n",
++		mc_compressor, (unsigned long)MEMCOMP_MAX_COMP_SIZE);
++	return 0;
++
++err_pcpu:
++	for_each_possible_cpu(cpu) {
++		struct memcomp_pcpu *pcpu = per_cpu_ptr(&mc_pcpu, cpu);
++
++		kfree(pcpu->buf);
++		pcpu->buf = NULL;
++		if (pcpu->tfm) {
++			crypto_free_comp(pcpu->tfm);
++			pcpu->tfm = NULL;
++		}
++	}
++	zs_destroy_pool(mc_pool);
++	mc_pool = NULL;
++err_pool:
++	kmem_cache_destroy(mc_slot_cache);
++	mc_slot_cache = NULL;
++	return err;
++}
++late_initcall(memcomp_init);
+diff --git a/mm/memory.c b/mm/memory.c
+index 6fd35975f..ba01d765d 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -48,6 +48,7 @@
+ #include <linux/hugetlb.h>
+ #include <linux/mman.h>
+ #include <linux/swap.h>
++#include <linux/memcomp.h>
+ #include <linux/highmem.h>
+ #include <linux/pagemap.h>
+ #include <linux/memremap.h>
+@@ -877,6 +878,10 @@ copy_nonpresent_pte(struct mm_struct *dst_mm, struct mm_struct *src_mm,
+ 			spin_unlock(&mmlist_lock);
+ 		}
+ 		rss[MM_SWAPENTS]++;
++	} else if (is_memcomp_entry(entry)) {
++		if (memcomp_dup_entry(entry) < 0)
++			return -EIO;
++		rss[MM_SWAPENTS]++;
+ 	} else if (is_migration_entry(entry)) {
+ 		page = pfn_swap_entry_to_page(entry);
+ 
+@@ -1643,6 +1648,14 @@ static unsigned long zap_pte_range(struct mmu_gather *tlb,
+ 			continue;
+ 		}
+ 
++		if (is_memcomp_entry(entry)) {
++			if (!should_zap_cows(details))
++				continue;
++			rss[MM_SWAPENTS]--;
++			memcomp_put_entry(entry);
++			pte_clear_not_present_full(mm, addr, pte, tlb->fullmm);
++			continue;
++		}
+ 		if (!non_swap_entry(entry)) {
+ 			/* Genuine swap entry, hence a private anon page */
+ 			if (!should_zap_cows(details))
+@@ -4762,7 +4775,9 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
+ 			ret = VM_FAULT_RETRY;
+ 			goto out;
+ 		}
+-		if (is_migration_entry(entry)) {
++		if (is_memcomp_entry(entry)) {
++			ret = memcomp_do_fault(vmf, entry);
++		} else if (is_migration_entry(entry)) {
+ 			migration_entry_wait(vma->vm_mm, vmf->pmd,
+ 					     vmf->address);
+ 		} else if (is_device_exclusive_entry(entry)) {
+diff --git a/mm/mincore.c b/mm/mincore.c
+index 9122676b5..3d2ab2575 100644
+--- a/mm/mincore.c
++++ b/mm/mincore.c
+@@ -131,10 +131,11 @@ static int mincore_pte_range(pmd_t *pmd, unsigned long addr, unsigned long end,
+ 
+ 			if (non_swap_entry(entry)) {
+ 				/*
+-				 * migration or hwpoison entries are always
+-				 * uptodate
++				 * memcomp entries hold compressed pages not
++				 * directly mapped in RAM; migration or hwpoison
++				 * entries are always uptodate.
+ 				 */
+-				*vec = 1;
++				*vec = is_memcomp_entry(entry) ? 0 : 1;
+ 			} else {
+ #ifdef CONFIG_SWAP
+ 				*vec = mincore_page(swap_address_space(entry),
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index 14693c945..062debf49 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -18,6 +18,7 @@
+ #include <linux/gfp.h>
+ #include <linux/kernel_stat.h>
+ #include <linux/swap.h>
++#include <linux/memcomp.h>
+ #include <linux/pagemap.h>
+ #include <linux/init.h>
+ #include <linux/highmem.h>
+@@ -560,6 +561,9 @@ static inline bool can_reclaim_anon_pages(struct mem_cgroup *memcg,
+ 					  int nid,
+ 					  struct scan_control *sc)
+ {
++	if (memcomp_anon_reclaim_enabled())
++		return true;
++
+ 	if (memcg == NULL) {
+ 		/*
+ 		 * For non-memcg reclaim, is there
+@@ -1633,6 +1637,23 @@ static unsigned int shrink_page_list(struct list_head *page_list,
+ 					goto keep_locked;
+ 				if (page_maybe_dma_pinned(page))
+ 					goto keep_locked;
++				if (memcomp_enabled() && !PageTransCompound(page) &&
++				    !PageHuge(page) && !PageKsm(page)) {
++					if (memcomp_reclaim_anon_page(page)) {
++						ClearPageDirty(page);
++						ClearPageSwapBacked(page);
++						if (page_ref_freeze(page, 1)) {
++							unlock_page(page);
++							stat->nr_pageout += nr_pages;
++							goto free_it;
++						}
++						unlock_page(page);
++						trace_android_vh_page_trylock_clear(page);
++						nr_reclaimed += nr_pages;
++						continue;
++					}
++					goto activate_locked;
++				}
+ 				if (PageTransHuge(page)) {
+ 					/* cannot split THP, skip it */
+ 					if (!can_split_huge_page(page, NULL))
+@@ -3195,6 +3216,7 @@ static int get_swappiness(struct lruvec *lruvec, struct scan_control *sc)
+ 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
+ 
+ 	if (!can_demote(pgdat->node_id, sc) &&
++		!memcomp_anon_reclaim_enabled() &&
+ 		mem_cgroup_get_nr_swap_pages(memcg) <= 0)
+ 		return 0;
+ 
