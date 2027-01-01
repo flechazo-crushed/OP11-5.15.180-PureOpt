@@ -3118,9 +3118,9 @@ runs:
         op11_extras=()
         if [[ ${PUREOPT_OP11_EXTRAS:-false} == true ]]; then
           op11_extras=(JOYSTICK_XPAD_FF JOYSTICK_XPAD_LEDS LOGITECH_FF LOGIRUMBLEPAD2_FF
-                       INPUT_JOYDEV EROFS_FS_ZIP_LZMA BLK_WBT)
-          # Keep ADIOS baseline: WBT support only, no automatic throttling.
-          scripts/config --file "$OUT/.config" -d BLK_WBT_MQ
+                       INPUT_JOYDEV EROFS_FS_ZIP_LZMA)
+          # Restore the .180 block-layer baseline, not just the runtime default.
+          scripts/config --file "$OUT/.config" -d BLK_WBT_MQ -d BLK_WBT
           if [[ ${PUREOPT_ENABLE_PIE:-false} == true ]]; then
             op11_extras+=(NET_SCH_PIE NET_SCH_FQ_PIE)
           fi
@@ -3130,10 +3130,11 @@ runs:
         fi
         make LD="$COMMON_KERNEL_FOLDER/ld-wrapper" HOSTLD="$COMMON_KERNEL_FOLDER/ld-wrapper" O="$OUT" olddefconfig
         if [[ ${PUREOPT_OP11_EXTRAS:-false} == true ]]; then
-          grep -Fxq '# CONFIG_BLK_WBT_MQ is not set' "$OUT/.config" || {
-            echo '::error::OP11 requires automatic WBT to stay disabled'
+          if ! grep -Fxq '# CONFIG_BLK_WBT is not set' "$OUT/.config" ||
+             grep -Eq '^CONFIG_BLK_WBT(_MQ)?=[ym]$' "$OUT/.config"; then
+            echo '::error::OP11 .180 baseline requires WBT to remain disabled'
             exit 1
-          }
+          fi
         fi
         for opt in "${op11_extras[@]}"; do
           grep -Fxq "CONFIG_${opt}=y" "$OUT/.config" || {
