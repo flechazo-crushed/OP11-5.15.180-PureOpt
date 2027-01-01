@@ -237,10 +237,10 @@ index d52f25b29..10cf77b97 100644
  			nr_swap--;
 diff --git a/mm/memcomp.c b/mm/memcomp.c
 new file mode 100644
-index 000000000..a0978aa76
+index 000000000..47ed20064
 --- /dev/null
 +++ b/mm/memcomp.c
-@@ -0,0 +1,1301 @@
+@@ -0,0 +1,1382 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * memcomp - in-memory compressed backing store for reclaimed anonymous pages
@@ -355,7 +355,8 @@ index 000000000..a0978aa76
 +
 +enum mc_event {
 +	MC_MIGRATE, MC_REF, MC_CODEC, MC_RATIO, MC_ZS, MC_SLOT, MC_XA, MC_PTE,
-+	MC_DECODE_FAIL, MC_ENC_CALLS, MC_DEC_CALLS, MC_ENC_NS, MC_DEC_NS, MC_NR
++	MC_DECODE_FAIL, MC_ENC_CALLS, MC_DEC_CALLS, MC_ENC_NS, MC_DEC_NS,
++	MC_PROBE_GOOD, MC_PROBE_BAD, MC_PROBE_MISS, MC_PROBE_HIT, MC_NR
 +};
 +
 +enum mc_path { MC_DECODE, MC_LOCK_WAIT, MC_FAULT, MC_PATHS };
@@ -607,12 +608,32 @@ index 000000000..a0978aa76
 +	return true;
 +}
 +
++#ifdef CONFIG_MEMCOMP_DEBUG_STATS
++/* Shadow only: sample one page in 64; never change admission or skip the codec. */
++static DEFINE_PER_CPU(unsigned int, mc_probe_seq);
++static bool mc_shadow_poor(const u8 *src)
++{
++	u64 seen = 0;
++	unsigned int i;
++
++	for (i = 0; i < 64; i++) {
++		u8 v = src[i * (PAGE_SIZE / 64)];
++
++		seen |= 1ULL << ((v ^ (v >> 6)) & 63);
++	}
++	return hweight64(seen) >= 36;
++}
++#endif
++
 +static int memcomp_compress_page(struct page *page, unsigned long *out_handle,
 +				 u16 *out_len)
 +{
 +	struct memcomp_pcpu *pcpu;
 +	void *src, *dst;
 +	unsigned int dlen = MEMCOMP_BUF_SIZE;
++#ifdef CONFIG_MEMCOMP_DEBUG_STATS
++	bool probe, predicted;
++#endif
 +	u64 start;
 +	unsigned long handle;
 +	int ret;
@@ -626,11 +647,25 @@ index 000000000..a0978aa76
 +	}
 +
 +	src = kmap_local_page(page);
++#ifdef CONFIG_MEMCOMP_DEBUG_STATS
++	probe = !(this_cpu_inc_return(mc_probe_seq) & 63U);
++	predicted = probe && mc_shadow_poor(src);
++#endif
 +	start = mc_start();
 +	ret = crypto_comp_compress(pcpu->tfm, src, PAGE_SIZE, pcpu->buf, &dlen);
 +	mc_elapsed(MC_ENC_NS, start);
 +	mc_count(MC_ENC_CALLS);
 +	kunmap_local(src);
++#ifdef CONFIG_MEMCOMP_DEBUG_STATS
++	if (unlikely(probe && !ret && dlen)) {
++		bool poor = dlen > MEMCOMP_MAX_COMP_SIZE;
++
++		if (predicted)
++			mc_count(poor ? MC_PROBE_HIT : MC_PROBE_MISS);
++		else
++			mc_count(poor ? MC_PROBE_BAD : MC_PROBE_GOOD);
++	}
++#endif
 +
 +	if (ret || dlen == 0 || dlen > MEMCOMP_MAX_COMP_SIZE) {
 +		mutex_unlock(&pcpu->lock);
@@ -1052,7 +1087,11 @@ index 000000000..a0978aa76
 +		[MC_ENC_CALLS] = "compress_calls",
 +		[MC_DEC_CALLS] = "decompress_calls",
 +		[MC_ENC_NS] = "compress_time_ns",
-+		[MC_DEC_NS] = "decompress_time_ns"
++		[MC_DEC_NS] = "decompress_time_ns",
++		[MC_PROBE_GOOD] = "shadow_keep_good",
++		[MC_PROBE_BAD] = "shadow_keep_poor",
++		[MC_PROBE_MISS] = "shadow_reject_good",
++		[MC_PROBE_HIT] = "shadow_reject_poor"
 +	};
 +	u64 zero = atomic64_read(&mc_zero_pages);
 +	u64 stored = atomic64_read(&mc_stored_pages);
@@ -1093,6 +1132,8 @@ index 000000000..a0978aa76
 +static bool mc_async, mc_worker_ready;
 +static atomic64_t mc_scanned, mc_selected, mc_freed, mc_batches;
 +static atomic64_t mc_slices, mc_empty, mc_backoffs, mc_slice_ns;
++static atomic64_t mc_pick_ns, mc_no_mm, mc_protected, mc_busy, mc_walk_err;
++static atomic64_t mc_no_ptes, mc_aborted, mc_no_cold, mc_unreclaimed;
 +static atomic64_t mc_skip_pool, mc_skip_low, mc_skip_high, mc_no_app, mc_cooldowns;
 +
 +/* Only the proactive worker backs off. Demand reclaim never waits here. */
@@ -1184,14 +1225,22 @@ index 000000000..a0978aa76
 +	return sysfs_emit(buf, "scanned_ptes %lld\nisolated_pages %lld\n"
 +			  "reclaimed_pages %lld\nbatches %lld\n"
 +			  "slices %lld\nempty_slices %lld\nbackoffs %lld\nslice_time_ns %lld\n"
-+			  "skip_pool %lld\nskip_emergency %lld\nskip_watermark %lld\nno_app %lld\napp_cooldowns %lld\n",
++			  "skip_pool %lld\nskip_emergency %lld\nskip_watermark %lld\nno_app %lld\napp_cooldowns %lld\n"
++			  "select_time_ns %lld\nno_mm %lld\nmemcg_protected %lld\nmmap_busy %lld\n"
++			  "walk_errors %lld\nno_ptes %lld\nrecheck_abort %lld\n"
++			  "no_candidates %lld\nbatch_no_reclaim %lld\n",
 +			  atomic64_read(&mc_scanned), atomic64_read(&mc_selected),
 +			  atomic64_read(&mc_freed), atomic64_read(&mc_batches),
 +			  atomic64_read(&mc_slices), atomic64_read(&mc_empty),
 +			  atomic64_read(&mc_backoffs), atomic64_read(&mc_slice_ns),
 +			  atomic64_read(&mc_skip_pool), atomic64_read(&mc_skip_low),
 +			  atomic64_read(&mc_skip_high), atomic64_read(&mc_no_app),
-+			  atomic64_read(&mc_cooldowns));
++			  atomic64_read(&mc_cooldowns),
++			  atomic64_read(&mc_pick_ns), atomic64_read(&mc_no_mm),
++			  atomic64_read(&mc_protected), atomic64_read(&mc_busy),
++			  atomic64_read(&mc_walk_err), atomic64_read(&mc_no_ptes),
++			  atomic64_read(&mc_aborted), atomic64_read(&mc_no_cold),
++			  atomic64_read(&mc_unreclaimed));
 +}
 +static struct kobj_attribute proactive_stat_attr = __ATTR_RO(proactive_stat);
 +
@@ -1305,7 +1354,7 @@ index 000000000..a0978aa76
 +}
 +
 +static unsigned int mc_reclaim_slice(struct task_struct *p, unsigned long *pos,
-+				     unsigned int mode)
++				     unsigned int mode, bool *assessed)
 +{
 +	struct mm_struct *mm = get_task_mm(p);
 +	struct mc_scan scan = { .pages = LIST_HEAD_INIT(scan.pages) };
@@ -1313,14 +1362,24 @@ index 000000000..a0978aa76
 +	struct vm_area_struct *vma;
 +	unsigned int left = MC_SCAN, vmas = MC_VMAS, freed = 0;
 +	unsigned long addr = *pos;
++	bool walk_error = false;
 +
-+	*pos = 0;
-+	if (!mm)
++	/* A skipped attempt is not evidence that this app has no cold pages. */
++	*assessed = false;
++	if (!mm) {
++		atomic64_inc(&mc_no_mm);
 +		return 0;
++	}
 +	cg = get_mem_cgroup_from_mm(mm);
-+	if ((cg && (mem_cgroup_below_low(cg) || mem_cgroup_below_min(cg) ||
-+		    !mem_cgroup_swappiness(cg))) || !mmap_read_trylock(mm))
++	if (cg && (mem_cgroup_below_low(cg) || mem_cgroup_below_min(cg) ||
++		   !mem_cgroup_swappiness(cg))) {
++		atomic64_inc(&mc_protected);
 +		goto out;
++	}
++	if (!mmap_read_trylock(mm)) {
++		atomic64_inc(&mc_busy);
++		goto out;
++	}
 +	for (vma = find_vma(mm, addr); vma && left && vmas; vma = vma->vm_next) {
 +		unsigned long end;
 +		int ret;
@@ -1335,6 +1394,11 @@ index 000000000..a0978aa76
 +		end = min(vma->vm_end, addr + (unsigned long)left * PAGE_SIZE);
 +		left -= (end - addr) >> PAGE_SHIFT;
 +		ret = walk_page_range(mm, addr, end, &mc_walk_ops, &scan);
++		if (ret < 0) {
++			*pos = addr;
++			walk_error = true;
++			break;
++		}
 +		*pos = ret ? scan.next : end;
 +		if (ret || end < vma->vm_end)
 +			break;
@@ -1344,11 +1408,23 @@ index 000000000..a0978aa76
 +	mmap_read_unlock(mm);
 +	atomic64_add(scan.scanned, &mc_scanned);
 +	atomic64_add(scan.taken, &mc_selected);
-+	if (scan.taken && mc_policy() == mode && mc_cached(p) &&
-+	    READ_ONCE(p->mm) == mm && memcomp_anon_reclaim_enabled()) {
++	if (walk_error) {
++		atomic64_inc(&mc_walk_err);
++	} else if (!scan.scanned) {
++		atomic64_inc(&mc_no_ptes);
++	} else if (mc_policy() != mode || !mc_cached(p) ||
++		   READ_ONCE(p->mm) != mm || !memcomp_anon_reclaim_enabled()) {
++		atomic64_inc(&mc_aborted);
++	} else if (!scan.taken) {
++		*assessed = true;
++		atomic64_inc(&mc_no_cold);
++	} else {
++		*assessed = true;
 +		atomic64_inc(&mc_batches);
 +		freed = reclaim_pages(&scan.pages);
 +		atomic64_add(freed, &mc_freed);
++		if (!freed)
++			atomic64_inc(&mc_unreclaimed);
 +	}
 +	while (!list_empty(&scan.pages)) {
 +		struct page *page = list_first_entry(&scan.pages, struct page, lru);
@@ -1375,6 +1451,7 @@ index 000000000..a0978aa76
 +	while (!kthread_should_stop()) {
 +		struct task_struct *p;
 +		unsigned int mode, low, freed, delay = 2000;
++		bool assessed;
 +		u64 started;
 +		long available;
 +		unsigned long total;
@@ -1414,7 +1491,9 @@ index 000000000..a0978aa76
 +			goto sleep;
 +		}
 +		active = true;
++		started = ktime_get_ns();
 +		p = mc_next_app(after);
++		atomic64_add(ktime_get_ns() - started, &mc_pick_ns);
 +		if (!p) {
 +			if (!after)
 +				atomic64_inc(&mc_no_app);
@@ -1427,12 +1506,14 @@ index 000000000..a0978aa76
 +		if (!mc_same_task(hint, pid, p->start_boottime))
 +			*hint = (struct mc_hint){ .pid = pid, .birth = p->start_boottime };
 +		started = ktime_get_ns();
-+		freed = mc_reclaim_slice(p, &hint->pos, mode);
++		freed = mc_reclaim_slice(p, &hint->pos, mode, &assessed);
 +		atomic64_add(ktime_get_ns() - started, &mc_slice_ns);
 +		atomic64_inc(&mc_slices);
-+		mc_update_hint(hint, freed, ktime_get_boottime_ns());
++		/* Preserve global idle backoff even for skipped attempts. */
++		if (assessed)
++			mc_update_hint(hint, freed, ktime_get_boottime_ns());
 +		put_task_struct(p);
-+		if (!hint->pos || (!freed && !hint->empty) || ++slices >= 8) {
++		if (!assessed || !hint->pos || (!freed && !hint->empty) || ++slices >= 8) {
 +			after = pid;
 +			slices = 0;
 +		}
