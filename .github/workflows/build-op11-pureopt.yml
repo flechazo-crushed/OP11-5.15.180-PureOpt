@@ -45,6 +45,10 @@ on:
         description: 'Enable ADIOS I/O scheduler'
         type: boolean
         default: true
+      enable_pie:
+        description: 'Build extra PIE/FQ-PIE qdiscs for testing (does not switch active queues)'
+        type: boolean
+        default: true
       runner:
         description: 'Build runner (ubuntu-24.04 = GitHub cloud, self-hosted = your PC)'
         type: choice
@@ -123,6 +127,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PUREOPT_OP11_EXTRAS: 'true'
+          PUREOPT_ENABLE_PIE: ${{ inputs.enable_pie && 'true' || 'false' }}
           CCACHE_DIR: /tmp/.ccache
           CCACHE_MAXSIZE: 12G
           CCACHE_COMPILERCHECK: content

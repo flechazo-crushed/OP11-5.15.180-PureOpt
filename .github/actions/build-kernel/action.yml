@@ -3114,15 +3114,27 @@ runs:
             -e "CRYPTO_${mc_algo^^}" -e ZSMALLOC -d ZRAM -d ZSWAP -e MEMCOMP -e MEMCOMP_DEBUG_STATS \
             --set-str MEMCOMP_DEFAULT_COMPRESSOR "$mc_algo"
         fi
-        # Build alternate qdiscs without changing the default queue or TCP policy.
+        # OP11: keep vendor queue selection and the existing FQ/FQ-CoDel/CAKE set.
         op11_extras=()
         if [[ ${PUREOPT_OP11_EXTRAS:-false} == true ]]; then
-          op11_extras=(NET_SCH_PIE NET_SCH_FQ_PIE JOYSTICK_XPAD_FF)
+          op11_extras=(JOYSTICK_XPAD_FF JOYSTICK_XPAD_LEDS LOGITECH_FF LOGIRUMBLEPAD2_FF
+                       INPUT_JOYDEV EROFS_FS_ZIP_LZMA BLK_WBT)
+          # Keep ADIOS baseline: WBT support only, no automatic throttling.
+          scripts/config --file "$OUT/.config" -d BLK_WBT_MQ
+          if [[ ${PUREOPT_ENABLE_PIE:-false} == true ]]; then
+            op11_extras+=(NET_SCH_PIE NET_SCH_FQ_PIE)
+          fi
           for opt in "${op11_extras[@]}"; do
             scripts/config --file "$OUT/.config" -e "$opt"
           done
         fi
         make LD="$COMMON_KERNEL_FOLDER/ld-wrapper" HOSTLD="$COMMON_KERNEL_FOLDER/ld-wrapper" O="$OUT" olddefconfig
+        if [[ ${PUREOPT_OP11_EXTRAS:-false} == true ]]; then
+          grep -Fxq '# CONFIG_BLK_WBT_MQ is not set' "$OUT/.config" || {
+            echo '::error::OP11 requires automatic WBT to stay disabled'
+            exit 1
+          }
+        fi
         for opt in "${op11_extras[@]}"; do
           grep -Fxq "CONFIG_${opt}=y" "$OUT/.config" || {
             echo "::error::OP11 CONFIG_${opt} missing after olddefconfig"

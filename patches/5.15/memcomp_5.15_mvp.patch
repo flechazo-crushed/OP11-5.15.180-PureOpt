@@ -237,10 +237,10 @@ index d52f25b29..10cf77b97 100644
  			nr_swap--;
 diff --git a/mm/memcomp.c b/mm/memcomp.c
 new file mode 100644
-index 000000000..c1f5e5b23
+index 000000000..6b84ce4b7
 --- /dev/null
 +++ b/mm/memcomp.c
-@@ -0,0 +1,1401 @@
+@@ -0,0 +1,1444 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * memcomp - in-memory compressed backing store for reclaimed anonymous pages
@@ -263,6 +263,7 @@ index 000000000..c1f5e5b23
 +#include <linux/hash.h>
 +#include <linux/kthread.h>
 +#include <linux/pagewalk.h>
++#include <linux/pid_namespace.h>
 +#include <linux/sched/mm.h>
 +#include <linux/sched/signal.h>
 +#include <linux/crypto.h>
@@ -1133,7 +1134,7 @@ index 000000000..c1f5e5b23
 +static atomic64_t mc_scanned, mc_selected, mc_freed, mc_batches;
 +static atomic64_t mc_slices, mc_empty, mc_backoffs, mc_slice_ns;
 +static atomic64_t mc_pick_ns, mc_no_mm, mc_protected, mc_busy, mc_walk_err;
-+static atomic64_t mc_sparse_cooldowns;
++static atomic64_t mc_sparse_cooldowns, mc_pick_walks, mc_pick_hits;
 +static atomic64_t mc_no_ptes, mc_aborted, mc_no_cold, mc_unreclaimed;
 +static atomic64_t mc_skip_pool, mc_skip_low, mc_skip_high, mc_no_app, mc_cooldowns;
 +
@@ -1229,7 +1230,8 @@ index 000000000..c1f5e5b23
 +			  "skip_pool %lld\nskip_emergency %lld\nskip_watermark %lld\nno_app %lld\napp_cooldowns %lld\n"
 +			  "select_time_ns %lld\nno_mm %lld\nmemcg_protected %lld\nmmap_busy %lld\n"
 +			  "walk_errors %lld\nno_ptes %lld\nrecheck_abort %lld\n"
-+			  "no_candidates %lld\nbatch_no_reclaim %lld\nsparse_cooldowns %lld\n",
++			  "no_candidates %lld\nbatch_no_reclaim %lld\nsparse_cooldowns %lld\n"
++			  "select_walks %lld\nselect_hits %lld\n",
 +			  atomic64_read(&mc_scanned), atomic64_read(&mc_selected),
 +			  atomic64_read(&mc_freed), atomic64_read(&mc_batches),
 +			  atomic64_read(&mc_slices), atomic64_read(&mc_empty),
@@ -1241,7 +1243,8 @@ index 000000000..c1f5e5b23
 +			  atomic64_read(&mc_protected), atomic64_read(&mc_busy),
 +			  atomic64_read(&mc_walk_err), atomic64_read(&mc_no_ptes),
 +			  atomic64_read(&mc_aborted), atomic64_read(&mc_no_cold),
-+			  atomic64_read(&mc_unreclaimed), atomic64_read(&mc_sparse_cooldowns));
++			  atomic64_read(&mc_unreclaimed), atomic64_read(&mc_sparse_cooldowns),
++			  atomic64_read(&mc_pick_walks), atomic64_read(&mc_pick_hits));
 +}
 +static struct kobj_attribute proactive_stat_attr = __ATTR_RO(proactive_stat);
 +
@@ -1344,25 +1347,63 @@ index 000000000..c1f5e5b23
 +	}
 +}
 +
-+static struct task_struct *mc_next_app(pid_t after)
++/* Worker-private lookahead: never retain task pointers across sleeps. */
++#define MC_LOOKAHEAD 8
++struct mc_candidates {
++	struct { pid_t pid; u64 birth; } app[MC_LOOKAHEAD];
++	unsigned int nr, idx;
++	u64 expires;
++};
++
++static bool mc_eligible(struct task_struct *p, pid_t pid, u64 now)
++{
++	struct mc_hint *h = &mc_hints[hash_32(pid, 8)];
++
++	return mc_cached(p) && (!mc_same_task(h, pid, p->start_boottime) ||
++				now >= h->retry_ns);
++}
++
++static struct task_struct *mc_next_app(pid_t after, struct mc_candidates *q)
 +{
 +	struct task_struct *p, *best = NULL;
-+	pid_t id = INT_MAX;
 +	u64 now = ktime_get_boottime_ns();
 +
 +	rcu_read_lock();
++	for (; now < q->expires && q->idx < q->nr; q->idx++) {
++		pid_t pid = q->app[q->idx].pid;
++
++		if (pid <= after)
++			continue;
++		p = find_task_by_pid_ns(pid, &init_pid_ns);
++		if (!p || !thread_group_leader(p) ||
++		    p->start_boottime != q->app[q->idx].birth || !mc_eligible(p, pid, now))
++			continue;
++		atomic64_inc(&mc_pick_hits);
++		best = p;
++		goto out;
++	}
++
++	/* Keep the lowest eligible PIDs, preserving round-robin order. */
++	atomic64_inc(&mc_pick_walks);
++	q->nr = q->idx = 0;
++	q->expires = now + 4ULL * NSEC_PER_SEC;
 +	for_each_process(p) {
 +		pid_t pid = task_pid_nr(p);
++		unsigned int i;
 +
-+		if (pid > after && pid < id && mc_cached(p)) {
-+			struct mc_hint *h = &mc_hints[hash_32(pid, 8)];
-+
-+			if (mc_same_task(h, pid, p->start_boottime) && now < h->retry_ns)
-+				continue;
++		if (pid <= after || (q->nr == MC_LOOKAHEAD &&
++		    pid >= q->app[MC_LOOKAHEAD - 1].pid) || !mc_eligible(p, pid, now))
++			continue;
++		if (q->nr < MC_LOOKAHEAD)
++			q->nr++;
++		for (i = q->nr - 1; i && q->app[i - 1].pid > pid; i--)
++			q->app[i] = q->app[i - 1];
++		q->app[i].pid = pid;
++		q->app[i].birth = p->start_boottime;
++		if (!i)
 +			best = p;
-+			id = pid;
-+		}
 +	}
++out:
 +	if (best)
 +		get_task_struct(best);
 +	rcu_read_unlock();
@@ -1460,6 +1501,7 @@ index 000000000..c1f5e5b23
 +{
 +	/* Worker-private hints only; no task, mm or page references across sleeps. */
 +	struct mc_hint *hint;
++	struct mc_candidates candidates = { };
 +	unsigned int prev = 0, slices = 0, misses = 0, level = 0;
 +	pid_t after = 0, pid;
 +	bool active = false;
@@ -1482,6 +1524,7 @@ index 000000000..c1f5e5b23
 +		if (!active || mode != prev) {
 +			active = false;
 +			misses = level = 0;
++			candidates.nr = 0;
 +		}
 +		prev = mode;
 +		if (!mode || !READ_ONCE(vm_swappiness)) {
@@ -1510,7 +1553,7 @@ index 000000000..c1f5e5b23
 +		}
 +		active = true;
 +		started = ktime_get_ns();
-+		p = mc_next_app(after);
++		p = mc_next_app(after, &candidates);
 +		atomic64_add(ktime_get_ns() - started, &mc_pick_ns);
 +		if (!p) {
 +			if (!after)
