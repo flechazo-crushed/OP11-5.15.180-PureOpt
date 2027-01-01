@@ -237,10 +237,10 @@ index d52f25b29..10cf77b97 100644
  			nr_swap--;
 diff --git a/mm/memcomp.c b/mm/memcomp.c
 new file mode 100644
-index 000000000..6b84ce4b7
+index 000000000..7e31e7558
 --- /dev/null
 +++ b/mm/memcomp.c
-@@ -0,0 +1,1444 @@
+@@ -0,0 +1,1551 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * memcomp - in-memory compressed backing store for reclaimed anonymous pages
@@ -1121,8 +1121,11 @@ index 000000000..6b84ce4b7
 +
 +/* Proactive reclaim only. Never queue a fault, a locked page or a migration PTE. */
 +#define MC_BATCH 32
-+#define MC_SCAN 2048
-+#define MC_VMAS 64
++#define MC_SCAN 2048		/* PTE slots inspected, not virtual pages */
++#define MC_VMAS 64		/* eligible VMAs */
++#define MC_VISITS 256		/* all VMAs, including skipped mappings */
++#define MC_WALK_BYTES (256UL << 20)
++#define MC_WALK_NS (300ULL * NSEC_PER_USEC)
 +#define MC_LEASE_NS (15ULL * NSEC_PER_SEC)
 +
 +enum mc_mode { MC_PAUSE, MC_INTERACTIVE, MC_IDLE };
@@ -1137,6 +1140,15 @@ index 000000000..6b84ce4b7
 +static atomic64_t mc_sparse_cooldowns, mc_pick_walks, mc_pick_hits;
 +static atomic64_t mc_no_ptes, mc_aborted, mc_no_cold, mc_unreclaimed;
 +static atomic64_t mc_skip_pool, mc_skip_low, mc_skip_high, mc_no_app, mc_cooldowns;
++static atomic64_t mc_visited, mc_eligible_vmas, mc_holes, mc_timeouts;
++
++/* Count only the first rejection per slot; never update global stats under PTL. */
++enum mc_skip_reason {
++	MC_SKIP_ABSENT, MC_SKIP_YOUNG, MC_SKIP_SPECIAL, MC_SKIP_CONT,
++	MC_SKIP_UNSUITABLE, MC_SKIP_REFERENCED, MC_SKIP_ACTIVE,
++	MC_SKIP_SHARED, MC_SKIP_PINNED, MC_SKIP_ISOLATE, MC_SKIP_NR
++};
++static atomic64_t mc_skipped[MC_SKIP_NR];
 +
 +/* Only the proactive worker backs off. Demand reclaim never waits here. */
 +static unsigned int mc_slice_delay(unsigned int mode, unsigned int freed,
@@ -1224,7 +1236,16 @@ index 000000000..6b84ce4b7
 +
 +static ssize_t proactive_stat_show(struct kobject *k, struct kobj_attribute *a, char *buf)
 +{
-+	return sysfs_emit(buf, "scanned_ptes %lld\nisolated_pages %lld\n"
++	static const char * const reasons[MC_SKIP_NR] = {
++		[MC_SKIP_ABSENT] = "not_present", [MC_SKIP_YOUNG] = "young",
++		[MC_SKIP_SPECIAL] = "special", [MC_SKIP_CONT] = "cont_pte",
++		[MC_SKIP_UNSUITABLE] = "unsuitable", [MC_SKIP_REFERENCED] = "referenced",
++		[MC_SKIP_ACTIVE] = "active", [MC_SKIP_SHARED] = "shared",
++		[MC_SKIP_PINNED] = "dma_pinned", [MC_SKIP_ISOLATE] = "isolate",
++	};
++	int i, len;
++
++	len = sysfs_emit(buf, "scanned_ptes %lld\nisolated_pages %lld\n"
 +			  "reclaimed_pages %lld\nbatches %lld\n"
 +			  "slices %lld\nempty_slices %lld\nbackoffs %lld\nslice_time_ns %lld\n"
 +			  "skip_pool %lld\nskip_emergency %lld\nskip_watermark %lld\nno_app %lld\napp_cooldowns %lld\n"
@@ -1245,14 +1266,46 @@ index 000000000..6b84ce4b7
 +			  atomic64_read(&mc_aborted), atomic64_read(&mc_no_cold),
 +			  atomic64_read(&mc_unreclaimed), atomic64_read(&mc_sparse_cooldowns),
 +			  atomic64_read(&mc_pick_walks), atomic64_read(&mc_pick_hits));
++	len += sysfs_emit_at(buf, len, "visited_vmas %lld\neligible_vmas %lld\n"
++			     "hole_pages %lld\nwalk_timeouts %lld\n",
++			     atomic64_read(&mc_visited), atomic64_read(&mc_eligible_vmas),
++			     atomic64_read(&mc_holes), atomic64_read(&mc_timeouts));
++	for (i = 0; i < MC_SKIP_NR; i++)
++		len += sysfs_emit_at(buf, len, "skip_%s %lld\n", reasons[i],
++				     atomic64_read(&mc_skipped[i]));
++	return len;
 +}
 +static struct kobj_attribute proactive_stat_attr = __ATTR_RO(proactive_stat);
 +
 +struct mc_scan {
 +	struct list_head pages;
-+	unsigned int scanned, taken;
++	unsigned int scanned, taken, visited, eligible, holes;
++	unsigned int skipped[MC_SKIP_NR];
 +	unsigned long next;
++	u64 started;
++	bool timed_out;
 +};
++
++/* This is a soft limit on the mmap-locked walk, not on reclaim_pages(). */
++static bool mc_walk_expired(struct mc_scan *scan)
++{
++	if (ktime_get_ns() - scan->started < MC_WALK_NS)
++		return false;
++	scan->timed_out = true;
++	return true;
++}
++
++static int mc_scan_hole(unsigned long addr, unsigned long end, int depth,
++			struct mm_walk *walk)
++{
++	struct mc_scan *scan = walk->private;
++
++	scan->holes += (end - addr) >> PAGE_SHIFT;
++	if (!mc_walk_expired(scan))
++		return 0;
++	scan->next = end;
++	return 1;
++}
 +
 +/* Called with mmap_read_lock; leave young bits and large mappings alone. */
 +static int mc_scan_pmd(pmd_t *pmd, unsigned long addr, unsigned long end,
@@ -1266,37 +1319,64 @@ index 000000000..6b84ce4b7
 +	if (pmd_devmap_trans_unstable(pmd) || pmd_leaf(*pmd))
 +		return 0;
 +	base = pte = pte_offset_map_lock(walk->mm, pmd, addr, &ptl);
-+	for (; addr < end && scan->taken < MC_BATCH; addr += PAGE_SIZE, pte++) {
-+		pte_t entry = READ_ONCE(*pte);
++	for (; addr < end && scan->taken < MC_BATCH && scan->scanned < MC_SCAN;
++	     addr += PAGE_SIZE, pte++) {
++		pte_t entry;
 +		struct page *page;
 +
++		if (scan->scanned && !(scan->scanned & 63) && mc_walk_expired(scan))
++			break;
++		entry = READ_ONCE(*pte);
 +		scan->scanned++;
-+		if (!pte_present(entry) || pte_young(entry) || pte_special(entry) ||
-+		    pte_protnone(entry))
++		if (!pte_present(entry)) {
++			scan->skipped[MC_SKIP_ABSENT]++;
 +			continue;
++		}
++		if (pte_young(entry)) {
++			scan->skipped[MC_SKIP_YOUNG]++;
++			continue;
++		}
++		if (pte_special(entry) || pte_protnone(entry)) {
++			scan->skipped[MC_SKIP_SPECIAL]++;
++			continue;
++		}
 +#ifdef CONFIG_CONT_PTE_HUGEPAGE
-+		if (pte_cont(entry))
++		if (pte_cont(entry)) {
++			scan->skipped[MC_SKIP_CONT]++;
 +			continue;
++		}
 +#endif
 +		page = vm_normal_page(walk->vma, addr, entry);
 +		if (!page || PageCompound(page) || !PageAnon(page) || PageKsm(page) ||
-+		    !PageSwapBacked(page) || PageSwapCache(page) || PageReferenced(page) ||
-+		    PageActive(page) || PageMlocked(page) || PageUnevictable(page) ||
-+		    page_mapcount(page) != 1 || page_maybe_dma_pinned(page))
-+			continue;
-+		if (!isolate_lru_page(page)) {
++		    !PageSwapBacked(page) || PageSwapCache(page) || PageMlocked(page) ||
++		    PageUnevictable(page))
++			scan->skipped[MC_SKIP_UNSUITABLE]++;
++		else if (PageReferenced(page))
++			scan->skipped[MC_SKIP_REFERENCED]++;
++		else if (PageActive(page))
++			scan->skipped[MC_SKIP_ACTIVE]++;
++		else if (page_mapcount(page) != 1)
++			scan->skipped[MC_SKIP_SHARED]++;
++		else if (page_maybe_dma_pinned(page))
++			scan->skipped[MC_SKIP_PINNED]++;
++		else if (isolate_lru_page(page))
++			scan->skipped[MC_SKIP_ISOLATE]++;
++		else {
 +			list_add_tail(&page->lru, &scan->pages);
 +			scan->taken++;
 +		}
 +	}
 +	pte_unmap_unlock(base, ptl);
-+	if (scan->taken < MC_BATCH)
++	if (scan->taken < MC_BATCH && scan->scanned < MC_SCAN && !scan->timed_out)
 +		return 0;
 +	scan->next = addr;
 +	return 1;
 +}
 +
-+static const struct mm_walk_ops mc_walk_ops = { .pmd_entry = mc_scan_pmd };
++static const struct mm_walk_ops mc_walk_ops = {
++	.pmd_entry = mc_scan_pmd,
++	.pte_hole = mc_scan_hole,
++};
 +
 +/* Android cached apps only. Recheck after dropping the mmap lock. */
 +static bool mc_cached(struct task_struct *p)
@@ -1410,16 +1490,59 @@ index 000000000..6b84ce4b7
 +	return best;
 +}
 +
++/* Caller holds mmap_read_lock. The cursor always names the next unvisited byte. */
++static int mc_walk_slice(struct mm_struct *mm, unsigned long *pos, struct mc_scan *scan)
++{
++	struct vm_area_struct *vma;
++	unsigned long left = MC_WALK_BYTES;
++
++	scan->started = ktime_get_ns();
++	for (vma = find_vma(mm, *pos); vma; vma = vma->vm_next) {
++		unsigned long addr, end;
++		int ret;
++
++		if (!left || scan->visited >= MC_VISITS || scan->eligible >= MC_VMAS ||
++		    (scan->visited && mc_walk_expired(scan)))
++			break;
++		scan->visited++;
++		addr = max(*pos, vma->vm_start);
++		if (!vma_is_anonymous(vma) || !(vma->vm_flags & VM_READ) ||
++		    (vma->vm_flags & (VM_LOCKED | VM_SHARED | VM_SPECIAL | VM_HUGETLB |
++				      VM_UFFD_MISSING | VM_UFFD_WP | VM_UFFD_MINOR))) {
++			*pos = vma->vm_end;
++			continue;
++		}
++		scan->eligible++;
++		end = addr + min(vma->vm_end - addr, left);
++		ret = walk_page_range(mm, addr, end, &mc_walk_ops, scan);
++		if (ret < 0) {
++			*pos = addr;
++			return ret;
++		}
++		/* Both callbacks return 1 only after saving the exact resume address. */
++		*pos = ret ? scan->next : end;
++		if (*pos < vma->vm_end)
++			break;
++		if (ret) {
++			if (!vma->vm_next)
++				*pos = 0;
++			break;
++		}
++		left -= end - addr;
++	}
++	if (!vma)
++		*pos = 0;
++	return 0;
++}
++
 +static unsigned int mc_reclaim_slice(struct task_struct *p, unsigned long *pos,
 +				     unsigned int mode, bool *assessed, bool *sparse)
 +{
 +	struct mm_struct *mm = get_task_mm(p);
 +	struct mc_scan scan = { .pages = LIST_HEAD_INIT(scan.pages) };
 +	struct mem_cgroup *cg;
-+	struct vm_area_struct *vma;
-+	unsigned int left = MC_SCAN, vmas = MC_VMAS, freed = 0;
-+	unsigned long addr = *pos;
-+	bool walk_error = false;
++	unsigned int freed = 0;
++	int ret, i;
 +
 +	/* A skipped attempt is not evidence that this app has no cold pages. */
 +	*assessed = false;
@@ -1438,35 +1561,19 @@ index 000000000..6b84ce4b7
 +		atomic64_inc(&mc_busy);
 +		goto out;
 +	}
-+	for (vma = find_vma(mm, addr); vma && left && vmas; vma = vma->vm_next) {
-+		unsigned long end;
-+		int ret;
-+
-+		vmas--;
-+		addr = max(addr, vma->vm_start);
-+		*pos = vma->vm_end;
-+		if (!vma_is_anonymous(vma) || !(vma->vm_flags & VM_READ) ||
-+		    (vma->vm_flags & (VM_LOCKED | VM_SHARED | VM_SPECIAL | VM_HUGETLB |
-+				      VM_UFFD_MISSING | VM_UFFD_WP | VM_UFFD_MINOR)))
-+			continue;
-+		end = min(vma->vm_end, addr + (unsigned long)left * PAGE_SIZE);
-+		left -= (end - addr) >> PAGE_SHIFT;
-+		ret = walk_page_range(mm, addr, end, &mc_walk_ops, &scan);
-+		if (ret < 0) {
-+			*pos = addr;
-+			walk_error = true;
-+			break;
-+		}
-+		*pos = ret ? scan.next : end;
-+		if (ret || end < vma->vm_end)
-+			break;
-+	}
-+	if (!vma)
-+		*pos = 0;
++	ret = mc_walk_slice(mm, pos, &scan);
 +	mmap_read_unlock(mm);
 +	atomic64_add(scan.scanned, &mc_scanned);
 +	atomic64_add(scan.taken, &mc_selected);
-+	if (walk_error) {
++	atomic64_add(scan.visited, &mc_visited);
++	atomic64_add(scan.eligible, &mc_eligible_vmas);
++	atomic64_add(scan.holes, &mc_holes);
++	if (scan.timed_out)
++		atomic64_inc(&mc_timeouts);
++	for (i = 0; i < MC_SKIP_NR; i++)
++		if (scan.skipped[i])
++			atomic64_add(scan.skipped[i], &mc_skipped[i]);
++	if (ret < 0) {
 +		atomic64_inc(&mc_walk_err);
 +	} else if (!scan.scanned) {
 +		*sparse = true;
