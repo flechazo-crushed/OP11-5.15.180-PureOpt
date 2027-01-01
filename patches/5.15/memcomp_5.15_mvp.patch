@@ -237,10 +237,10 @@ index d52f25b29..10cf77b97 100644
  			nr_swap--;
 diff --git a/mm/memcomp.c b/mm/memcomp.c
 new file mode 100644
-index 000000000..47ed20064
+index 000000000..c1f5e5b23
 --- /dev/null
 +++ b/mm/memcomp.c
-@@ -0,0 +1,1382 @@
+@@ -0,0 +1,1401 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * memcomp - in-memory compressed backing store for reclaimed anonymous pages
@@ -1133,6 +1133,7 @@ index 000000000..47ed20064
 +static atomic64_t mc_scanned, mc_selected, mc_freed, mc_batches;
 +static atomic64_t mc_slices, mc_empty, mc_backoffs, mc_slice_ns;
 +static atomic64_t mc_pick_ns, mc_no_mm, mc_protected, mc_busy, mc_walk_err;
++static atomic64_t mc_sparse_cooldowns;
 +static atomic64_t mc_no_ptes, mc_aborted, mc_no_cold, mc_unreclaimed;
 +static atomic64_t mc_skip_pool, mc_skip_low, mc_skip_high, mc_no_app, mc_cooldowns;
 +
@@ -1147,7 +1148,7 @@ index 000000000..47ed20064
 +		*level = 0;
 +	} else {
 +		atomic64_inc(&mc_empty);
-+		if (++(*misses) >= 8) {
++		if (++(*misses) >= (*level == 2 ? 4 : 8)) {
 +			*misses = 0;
 +			delay = 2000U << *level;
 +			if (*level < 2)
@@ -1228,7 +1229,7 @@ index 000000000..47ed20064
 +			  "skip_pool %lld\nskip_emergency %lld\nskip_watermark %lld\nno_app %lld\napp_cooldowns %lld\n"
 +			  "select_time_ns %lld\nno_mm %lld\nmemcg_protected %lld\nmmap_busy %lld\n"
 +			  "walk_errors %lld\nno_ptes %lld\nrecheck_abort %lld\n"
-+			  "no_candidates %lld\nbatch_no_reclaim %lld\n",
++			  "no_candidates %lld\nbatch_no_reclaim %lld\nsparse_cooldowns %lld\n",
 +			  atomic64_read(&mc_scanned), atomic64_read(&mc_selected),
 +			  atomic64_read(&mc_freed), atomic64_read(&mc_batches),
 +			  atomic64_read(&mc_slices), atomic64_read(&mc_empty),
@@ -1240,7 +1241,7 @@ index 000000000..47ed20064
 +			  atomic64_read(&mc_protected), atomic64_read(&mc_busy),
 +			  atomic64_read(&mc_walk_err), atomic64_read(&mc_no_ptes),
 +			  atomic64_read(&mc_aborted), atomic64_read(&mc_no_cold),
-+			  atomic64_read(&mc_unreclaimed));
++			  atomic64_read(&mc_unreclaimed), atomic64_read(&mc_sparse_cooldowns));
 +}
 +static struct kobj_attribute proactive_stat_attr = __ATTR_RO(proactive_stat);
 +
@@ -1305,7 +1306,7 @@ index 000000000..47ed20064
 +/* Single writer: kcompressd. No persistent task or mm references. */
 +struct mc_hint {
 +	pid_t pid;
-+	unsigned int empty;
++	unsigned int empty, sparse;
 +	u64 birth, retry_ns;
 +	unsigned long pos;
 +};
@@ -1314,6 +1315,21 @@ index 000000000..47ed20064
 +static bool mc_same_task(const struct mc_hint *h, pid_t pid, u64 birth)
 +{
 +	return h->pid == pid && h->birth == birth;
++}
++
++/* Sparse ranges are not cold misses. Keep the cursor, pause only this app. */
++static void mc_sparse_hint(struct mc_hint *h, bool sparse, u64 now)
++{
++	if (!sparse) {
++		h->sparse = 0;
++		return;
++	}
++	if (h->sparse < 6)
++		h->sparse++;
++	if (h->sparse >= 3) {
++		h->retry_ns = now + (2ULL << (h->sparse - 3)) * NSEC_PER_SEC;
++		atomic64_inc(&mc_sparse_cooldowns);
++	}
 +}
 +
 +static void mc_update_hint(struct mc_hint *h, unsigned int freed, u64 now)
@@ -1354,7 +1370,7 @@ index 000000000..47ed20064
 +}
 +
 +static unsigned int mc_reclaim_slice(struct task_struct *p, unsigned long *pos,
-+				     unsigned int mode, bool *assessed)
++				     unsigned int mode, bool *assessed, bool *sparse)
 +{
 +	struct mm_struct *mm = get_task_mm(p);
 +	struct mc_scan scan = { .pages = LIST_HEAD_INIT(scan.pages) };
@@ -1366,6 +1382,7 @@ index 000000000..47ed20064
 +
 +	/* A skipped attempt is not evidence that this app has no cold pages. */
 +	*assessed = false;
++	*sparse = false;
 +	if (!mm) {
 +		atomic64_inc(&mc_no_mm);
 +		return 0;
@@ -1411,6 +1428,7 @@ index 000000000..47ed20064
 +	if (walk_error) {
 +		atomic64_inc(&mc_walk_err);
 +	} else if (!scan.scanned) {
++		*sparse = true;
 +		atomic64_inc(&mc_no_ptes);
 +	} else if (mc_policy() != mode || !mc_cached(p) ||
 +		   READ_ONCE(p->mm) != mm || !memcomp_anon_reclaim_enabled()) {
@@ -1451,7 +1469,7 @@ index 000000000..47ed20064
 +	while (!kthread_should_stop()) {
 +		struct task_struct *p;
 +		unsigned int mode, low, freed, delay = 2000;
-+		bool assessed;
++		bool assessed, sparse;
 +		u64 started;
 +		long available;
 +		unsigned long total;
@@ -1506,10 +1524,11 @@ index 000000000..47ed20064
 +		if (!mc_same_task(hint, pid, p->start_boottime))
 +			*hint = (struct mc_hint){ .pid = pid, .birth = p->start_boottime };
 +		started = ktime_get_ns();
-+		freed = mc_reclaim_slice(p, &hint->pos, mode, &assessed);
++		freed = mc_reclaim_slice(p, &hint->pos, mode, &assessed, &sparse);
 +		atomic64_add(ktime_get_ns() - started, &mc_slice_ns);
 +		atomic64_inc(&mc_slices);
-+		/* Preserve global idle backoff even for skipped attempts. */
++		if (sparse || assessed)
++			mc_sparse_hint(hint, sparse, ktime_get_boottime_ns());
 +		if (assessed)
 +			mc_update_hint(hint, freed, ktime_get_boottime_ns());
 +		put_task_struct(p);

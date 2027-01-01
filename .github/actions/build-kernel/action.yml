@@ -3114,7 +3114,21 @@ runs:
             -e "CRYPTO_${mc_algo^^}" -e ZSMALLOC -d ZRAM -d ZSWAP -e MEMCOMP -e MEMCOMP_DEBUG_STATS \
             --set-str MEMCOMP_DEFAULT_COMPRESSOR "$mc_algo"
         fi
+        # Build alternate qdiscs without changing the default queue or TCP policy.
+        op11_extras=()
+        if [[ ${PUREOPT_OP11_EXTRAS:-false} == true ]]; then
+          op11_extras=(NET_SCH_PIE NET_SCH_FQ_PIE JOYSTICK_XPAD_FF)
+          for opt in "${op11_extras[@]}"; do
+            scripts/config --file "$OUT/.config" -e "$opt"
+          done
+        fi
         make LD="$COMMON_KERNEL_FOLDER/ld-wrapper" HOSTLD="$COMMON_KERNEL_FOLDER/ld-wrapper" O="$OUT" olddefconfig
+        for opt in "${op11_extras[@]}"; do
+          grep -Fxq "CONFIG_${opt}=y" "$OUT/.config" || {
+            echo "::error::OP11 CONFIG_${opt} missing after olddefconfig"
+            exit 1
+          }
+        done
         if [[ $BUILD_ARG_OP_LTO == thin && $BUILD_ARG_ENABLE_MEMCOMP == true ]]; then
           grep '^CONFIG_LTO' "$OUT/.config" || true
           if ! grep -Fxq 'CONFIG_LTO_CLANG_THIN=y' "$OUT/.config" || grep -Fxq 'CONFIG_LTO_CLANG_FULL=y' "$OUT/.config"; then

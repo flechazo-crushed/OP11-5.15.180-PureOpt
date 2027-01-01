@@ -122,6 +122,7 @@ jobs:
         uses: ./.github/actions/build-kernel
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PUREOPT_OP11_EXTRAS: 'true'
           CCACHE_DIR: /tmp/.ccache
           CCACHE_MAXSIZE: 12G
           CCACHE_COMPILERCHECK: content
