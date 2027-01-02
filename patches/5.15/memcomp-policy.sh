@@ -9,13 +9,14 @@ GAME=/proc/game_opt/game_pid
 pick_mode() {
   mode=0
   panel=unknown
-  IFS= read -r panel < "$PANEL" || return 0
+  IFS= read -r panel < "$PANEL" || { off_count=0; return 0; }
   case "$panel" in
     Off)
-      # Confirm sleep; a missing/disconnected panel is not enough.
+      # Debounce without binder calls. Confirm sleep before every idle lease.
+      if [ "$off_count" -lt 5 ]; then off_count=$((off_count + 1)); return 0; fi
       if dumpsys power 2>/dev/null | grep -qE '^[[:space:]]*mWakefulness=(Asleep|Dozing)[[:space:]]*$'; then
-        if [ "$off_count" -lt 6 ]; then off_count=$((off_count + 1)); fi
-        if [ "$off_count" -ge 6 ]; then mode=2; fi
+        IFS= read -r panel < "$PANEL" || { off_count=0; return 0; }
+        if [ "$panel" = Off ]; then mode=2; else off_count=0; fi
       else
         off_count=0
       fi
@@ -51,5 +52,17 @@ while [ ! -f "$MODDIR/disable" ] && [ ! -f "$MODDIR/remove" ] && [ ! -f "$MODDIR
   [ "$enabled" = 1 ] || break
   pick_mode
   printf '%s\n' "$mode" > "$MC/proactive_mode" || break
-  sleep 5
+  # 15s kernel lease. During idle, check panel every 4s, renew every 8s.
+  if [ "$mode" = 2 ]; then
+    sleep 4
+    panel=unknown
+    if IFS= read -r panel < "$PANEL" && [ "$panel" = Off ]; then
+      sleep 4
+    else
+      off_count=0
+      printf '0\n' > "$MC/proactive_mode" || break
+    fi
+  else
+    sleep 5
+  fi
 done
